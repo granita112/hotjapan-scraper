@@ -1,0 +1,16 @@
+# Alat teknis (sudah di-commit; bagian ini hanya pola cadangan)
+# (file source berada di root dan TIDAK di-ignore)
+
+# Output unduhan
+*.mp4
+*.ts
+*.part
+*.part.json
+
+# Cache lokal & temp
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Config env (jika pakai .env)
+.env
