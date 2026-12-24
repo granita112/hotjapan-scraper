@@ -80,7 +80,61 @@ untuk 1080p), ffmpeg mengambil segmennya langsung -> `.mp4`.
 (`video-nss.xhcdn.com`) terbuka - itulah yang dipake.
 - Validasi hasil sama kayak `kb`; butuh `ffmpeg` terpasang.
 
+## Provider jsubindo.xyz
 
+Provider JAV Sub Indo `jsubindo.xyz` lewat subcommand `js`. **Bisa unduh
+video full** via m3u8 VOD (katalog ~391 judul JAV full, satu playlist per
+video). Fetch langsung `node:https` dengan header browser (site tidak kena
+DNS-sinkhole lokal, jadi tanpa DoH).
+
+```sh
+node hotjapan-scraper.mjs js list [page] [--pages N]
+node hotjapan-scraper.mjs js search "kata" [--pages N]
+node hotjapan-scraper.mjs js info <kode|url>
+node hotjapan-scraper.mjs js dl <kode|url> [...] [-o DIR] [-w N] [-k]
+```
+
+- `js list` video terbaru dari beranda (`/page/N`); default `--pages N`
+  (0 = semua, maks 100). Total ~391 video.
+- `js search` pakai `/search.php?s=<q>` (server-side).
+- `js info` nampilin judul, durasi, jumlah segmen, dan URL m3u8 dari halaman
+  `/embed/<kode>`.
+- `js dl` unduh video full: ambil ulang halaman embed (tanda tangan m3u8
+  berbasis waktu, jadi selalu fresh), parse playlist VOD, unduh segmen `.ts`
+  paralel (`-w N`, default 8), lalu di-mux ke `.mp4` via `ffmpeg -f concat`.
+- `-k/--keep-ts` simpan segmen `.ts`; `-o/--out DIR` tempat simpan; `-J/--json`
+  output mesin.
+- Validasi hasil sama kayak `kb` (tolak file < 64KB / GIF / HTML / m3u8
+  mentah); butuh `ffmpeg` terpasang.
+
+## Provider bokepi.tv
+
+Provider bokep Indo `bokepi.tv` lewat subcommand `bi`. **Bisa unduh video
+full** dengan resolve embed `vidara.to` -> master m3u8 multi-variant
+(480x854 / 720x1280) -> segmen paralel -> `ffmpeg`. Fetch langsung
+`node:https` (tanpa DoH).
+
+```sh
+node hotjapan-scraper.mjs bi list [page] [--pages N] [--cat <slug>]
+node hotjapan-scraper.mjs bi search "kata" [--pages N]
+node hotjapan-scraper.mjs bi info <slug|url>
+node hotjapan-scraper.mjs bi dl <slug|url> [...] [-o DIR] [-w N] [--res WxH] [-k]
+```
+
+- `bi list` video terbaru; `--cat <slug>` filter kategori (mis.
+  `bokep-indo`, `bokep-jilbab`, `bokep-jepang`) via `/videos/<cat>/`.
+- `bi search` pakai `/?s=<q>` (WordPress search, berpaginasi `/page/N/?s=`).
+- `bi info` nampilin judul, durasi, embed URL, dan master m3u8; slug boleh
+  slug polos (`...-224320`) atau URL lengkap.
+- `bi dl` unduh video full: halaman video -> iframe `vidara.to/e/<kode>` ->
+  `POST /api/stream` -> master m3u8 -> pilih variant (`--res WxH`, default
+  720p) -> segmen `.woff` (isinya MPEG-TS) diunduh paralel -> `ffmpeg -f
+  concat` -> `.mp4` valid.
+- `-w N` concurrency segmen (default 8); `-k/--keep-ts` simpan segmen;
+  `-o/--out DIR` tempat simpan; `-J/--json` output mesin.
+- Embed yang pakai host selain `vidara.to` (mis. `ystream.id`) ditolak
+  dengan pesan `embed tidak didukung: <host>`.
+- Validasi hasil sama kayak `kb`; butuh `ffmpeg` terpasang.
 
 ## Anti-block
 

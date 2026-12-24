@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.5.0";
+const VERSION = "2.6.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -2673,6 +2673,753 @@ process.exitCode = 2;
 }
 }
 
+// ── provider jsubindo.xyz (JAV Sub Indo; unduh video FULL via m3u8) ──
+// jsubindo.xyz tidak kena DNS-sinkhole lokal, jadi fetch langsung node:https
+// dengan header browser normal. Daftar video ada di beranda (berpaginasi
+// /page/N) dan pencarian /search.php?s=<q>; tiap kartu berupa
+// <a class="card" href="/embed/<code>">. Halaman embed berisi
+// <title>... Sub Indo</title> dan `var src = "\/s\/<epoch>\/<hash>\/<code>\/index.m3u8"`
+// (URL bertanda tangan; selalu ambil ulang dari halaman embed).
+// Alur unduh: embed -> m3u8 VOD -> ffmpeg -> .mp4 valid.
+
+const JS_HOST = "jsubindo.xyz";
+const JS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+/** Fetch via node:https dengan header browser + follow redirect 3xx manual. */
+async function jsFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
+  const u = new URL(url);
+  const mod = await import("node:https");
+  return new Promise((resolve, reject) => {
+    const headers = {
+      "user-agent": JS_UA,
+      "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "accept-language": "id-ID,id;q=0.9,en;q=0.8",
+      ...(ref ? { "referer": ref } : {}),
+    };
+    const req = mod.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: "GET", headers }, (r) => {
+      if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+        r.resume();
+        resolve(jsFetch(new URL(r.headers.location, u).toString(), { ref, timeoutMs, maxRedirects: maxRedirects - 1, binary }));
+        return;
+      }
+      const c = []; r.on("data", (d) => c.push(d));
+      r.on("end", () => {
+        const buf = Buffer.concat(c);
+        resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** jsFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
+async function jsFetch(url, opts = {}) {
+  const retries = opts.retries ?? 3;
+  let lastErr;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const r = await jsFetchOnce(url, opts);
+      if (r.status === 429 || r.status >= 500) { lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP"); }
+      else return r;
+    } catch (e) { lastErr = e; }
+    await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
+  }
+  if (lastErr instanceof ScrapeError) throw lastErr;
+  throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+}
+
+/** Parse kartu <a class="card" href="/embed/<code>"> dari listing/search. */
+function jsParseCards(html) {
+  const items = [], seen = new Set();
+  const re = /<a class="card" href="\/embed\/([a-z0-9]+)">([\s\S]*?)<\/a>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const code = m[1];
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const block = m[2];
+    const title = decodeEntities((block.match(/<div class="title">([\s\S]*?)<\/div>/) || [])[1] || (block.match(/<img[^>]*alt="([^"]*)"/) || [])[1] || code).replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+    const thumb = (block.match(/<img[^>]*src="([^"]+)"/) || [])[1] || null;
+    const meta = ((block.match(/<div class="meta">([\s\S]*?)<\/div>/) || [])[1] || "").replace(/\s+/g, " ").trim();
+    items.push({ code, title, thumb, meta, url: `https://${JS_HOST}/embed/${code}` });
+  }
+  return items;
+}
+
+/** Ekstrak judul + URL m3u8 dari halaman /embed/<code>. */
+function jsParseEmbed(html) {
+  const title = decodeEntities((html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "").replace(/\s+/g, " ").trim();
+  const m = html.match(/var\s+src\s*=\s*"([^"]+)"/);
+  let m3u8 = m ? m[1].replace(/\\\//g, "/") : null;
+  if (m3u8 && !/^https?:\/\//i.test(m3u8)) m3u8 = `https://${JS_HOST}` + (m3u8.startsWith("/") ? m3u8 : "/" + m3u8);
+  return { title, m3u8: m3u8 || null };
+}
+
+/** Validasi target js: kode embed atau URL /embed/<code> -> URL absolut. */
+function jsValidateTarget(t) {
+  const s = String(t).trim();
+  if (/^https:\/\/jsubindo\.xyz\/embed\/[a-z0-9]+\/?$/i.test(s)) return s.replace(/\/$/, "");
+  if (/^[a-z0-9]{6,32}$/i.test(s)) return `https://${JS_HOST}/embed/${s.toLowerCase()}`;
+  throw new ArgError(`target js harus kode embed atau URL /embed/<kode>: "${s}"`);
+}
+
+/** Hitung durasi (detik) + jumlah segmen dari playlist m3u8 (media atau master). */
+async function jsPlaylistInfo(m3u8Url, ref) {
+  let plUrl = m3u8Url;
+  let pl = (await jsFetch(plUrl, { ref })).body;
+  if (pl.includes("#EXT-X-STREAM-INF")) {
+    const variants = [...pl.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)].map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
+    if (variants.length) {
+      variants.sort((a, b) => (Number((b.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0) - (Number((a.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0));
+      plUrl = new URL(variants[0].uri, plUrl).toString();
+      pl = (await jsFetch(plUrl, { ref })).body;
+    }
+  }
+  let dur = 0, segs = 0;
+  for (const m of pl.matchAll(/#EXTINF:([\d.]+)/g)) { dur += parseFloat(m[1]); segs++; }
+  return { playlistUrl: plUrl, playlist: pl, segments: segs, duration: segs ? Math.round(dur) : null };
+}
+
+/** Ambil metadata video dari halaman /embed/<code>. */
+async function jsVideo(target) {
+  const u = jsValidateTarget(target);
+  const r = await jsFetch(u, { ref: `https://${JS_HOST}/` });
+  if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${target}`, "E_NOTFOUND");
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+  const e = jsParseEmbed(r.body);
+  if (!e.m3u8) throw new ScrapeError("m3u8 tak ditemukan di halaman embed", "E_PARSE");
+  const code = (u.match(/\/embed\/([a-z0-9]+)/i) || [])[1] || String(target).toLowerCase();
+  const pl = await jsPlaylistInfo(e.m3u8, u);
+  return { code, title: e.title, m3u8: e.m3u8, playlistUrl: pl.playlistUrl, playlist: pl.playlist, segments: pl.segments, duration: pl.duration, pageUrl: u };
+}
+
+/** Unduh video full: m3u8 VOD -> segmen .ts paralel -> ffmpeg concat ->
+ * .mp4 valid. Butuh ffmpeg. */
+async function jsDownloadHls(video, outBase, opts = {}) {
+  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh js butuh ffmpeg", "E_DEP");
+  const ref = video.pageUrl;
+  const segs = video.playlist.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const total = segs.length;
+  if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
+  const segPaths = segs.map((s) => new URL(s, video.playlistUrl).toString());
+  const segDir = outBase + ".segs";
+  fs.mkdirSync(segDir, { recursive: true });
+  const workers = opts.workers ?? 8;
+  let idx = 0, lastPct = -25;
+  const t0 = Date.now();
+  const failed = [];
+  async function dlOne() {
+    while (!STOP) {
+      const i = idx++;
+      if (i >= total) return;
+      const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
+      let ok = false;
+      for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+        if (STOP) break;
+        try {
+          const r = await jsFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          if (!r.buf || r.buf.length < 1000) throw new Error("segment terlalu kecil");
+          fs.writeFileSync(name, r.buf);
+          ok = true;
+        } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
+      }
+      if (!ok) failed.push(i + 1);
+      const pct = Math.round((Math.min(idx, total) / total) * 100);
+      if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, dlOne));
+  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
+  const listFile = path.join(segDir, "list.txt");
+  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+  const outMp4 = outBase + ".mp4";
+  const tmpMp4 = outMp4 + ".part";
+  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+  let ferr = "";
+  ff.stderr.on("data", (d) => (ferr += d.toString()));
+  const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
+  const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+  const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+  clearTimeout(ffKill); clearInterval(ffStop);
+  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+  fs.renameSync(tmpMp4, outMp4);
+  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
+  const size = fs.statSync(outMp4).size;
+  if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
+  return outMp4;
+}
+
+function jsHelpText() {
+  return `provider jsubindo.xyz (JAV Sub Indo; unduh video FULL):
+  node hotjapan-scraper.mjs js list [page] [--pages N]
+  node hotjapan-scraper.mjs js search <query> [--pages N]
+  node hotjapan-scraper.mjs js info <kode|url>
+  node hotjapan-scraper.mjs js dl <kode|url> [...] [-o DIR] [-w N] [-k]
+
+  - js list: video terbaru (beranda, /page/N); total ~391 video
+  - js search: cari via /search.php?s=<query>
+  - js info: metadata (judul, durasi, m3u8, jumlah segmen)
+  - js dl: unduh video FULL (m3u8 VOD -> segmen paralel -> ffmpeg -> .mp4)
+  - -w N concurrency segmen (default 8); -k/--keep-ts simpan segment
+  - tidak pakai DoH (site tidak di-sinkhole); butuh ffmpeg
+  - -J/--json untuk output mesin; -o DIR out
+  - lihat LEGAL.md sebelum menggunakan`;
+}
+
+async function cmdJsList(startPage, maxPages, opts) {
+  const base = `https://${JS_HOST}`;
+  const pageUrl = (p) => p <= 1 ? `${base}/` : `${base}/page/${p}`;
+  const raw = [];
+  const seen = new Set();
+  let pages = 0;
+  for (let p = startPage; ; p++) {
+    const drawn = p - startPage + 1;
+    if (maxPages > 0 && drawn > maxPages) break;
+    if (maxPages === 0 && drawn > 100) break; // batas aman
+    const r = await jsFetch(pageUrl(p), { ref: base });
+    if (r.status === 404) break;
+    if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+    const cards = jsParseCards(r.body);
+    if (!cards.length) break;
+    let fresh = 0;
+    for (const c of cards) { if (!seen.has(c.code)) { seen.add(c.code); raw.push(c); fresh++; } }
+    pages++;
+    const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+    if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break; // halaman terakhir lebih pendek / berulang / cap
+    await new Promise((x) => setTimeout(x, DELAY_MS));
+  }
+  const items = raw;
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "jsubindo", kind: "list", pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!items.length) { console.log("(tidak ada video)"); return; }
+  for (const it of items) console.log(`${it.code}\t${it.title}\t${it.thumb || ""}`);
+}
+
+async function cmdJsSearch(query, maxPages, opts) {
+  const base = `https://${JS_HOST}`;
+  const pageUrl = (p) => p <= 1
+    ? `${base}/search.php?s=${encodeURIComponent(query)}`
+    : `${base}/search.php?s=${encodeURIComponent(query)}&page=${p}`;
+  const raw = [];
+  const seen = new Set();
+  let pages = 0;
+  for (let p = 1; ; p++) {
+    const drawn = p;
+    if (maxPages > 0 && drawn > maxPages) break;
+    if (maxPages === 0 && drawn > 100) break;
+    const r = await jsFetch(pageUrl(p), { ref: base });
+    if (r.status === 404) break;
+    if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+    const cards = jsParseCards(r.body);
+    let fresh = 0;
+    for (const c of cards) { if (!seen.has(c.code)) { seen.add(c.code); raw.push(c); fresh++; } }
+    pages = p;
+    if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+    const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+    if (atCap) break;
+    await new Promise((x) => setTimeout(x, DELAY_MS));
+  }
+  const items = raw;
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "jsubindo", kind: "search", query, pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+  for (const it of items) console.log(`${it.code}\t${it.title}\t${it.thumb || ""}`);
+}
+
+async function cmdJsInfo(target, opts) {
+  const v = await jsVideo(target);
+  const out = {
+    provider: "jsubindo", kind: "info", code: v.code, title: v.title,
+    m3u8: v.m3u8, playlistUrl: v.playlistUrl, segments: v.segments,
+    duration: v.duration, durationFmt: xhFmtDur(v.duration), pageUrl: v.pageUrl,
+  };
+  if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+  console.log(`judul   : ${out.title || "-"}`);
+  console.log(`kode    : ${out.code}`);
+  console.log(`durasi  : ${out.durationFmt || "?"}`);
+  console.log(`segmen  : ${out.segments}`);
+  console.log(`m3u8    : ${out.m3u8}`);
+  console.log(`url     : ${out.pageUrl}`);
+}
+
+async function cmdJsDl(targets, opts) {
+  const outDir = opts.out || ".";
+  fs.mkdirSync(outDir, { recursive: true });
+  const workers = opts.workers ?? 8;
+  for (const t of targets) {
+    const v = await jsVideo(t);
+    const safe = cleanFileName(v.title || v.code, v.code);
+    const outBase = path.join(outDir, `js-${safe}`);
+    LOG.action(`unduh ${v.title || v.code} (${xhFmtDur(v.duration) || "?"})`);
+    const out = await jsDownloadHls(v, outBase, { workers, quiet: opts.quiet, keepTs: opts.keepTs });
+    LOG.ok(`simpan: ${out}`);
+  }
+}
+
+/** Dispatcher `js <subcommand>`. */
+async function cmdJs(pos, flags, opts) {
+  const sub = pos[0];
+  const rest = pos.slice(1);
+  const jsOpts = { json: !!flags.json, quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8 };
+  if (!sub) { console.log(jsHelpText()); process.exitCode = 2; return; }
+  switch (sub) {
+    case "list": {
+      let startPage = 1;
+      const num = rest.find((x) => /^\d+$/.test(x));
+      if (num) {
+        startPage = parseInt(num, 10);
+        if (startPage < 1) throw new ArgError("halaman minimal 1");
+      }
+      await cmdJsList(startPage, flags.pages ?? 0, jsOpts);
+      break;
+    }
+    case "search": {
+      if (!rest.length) throw new ArgError("js search butuh query");
+      await cmdJsSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, jsOpts);
+      break;
+    }
+    case "info": {
+      if (!rest.length) throw new ArgError("js info butuh kode embed");
+      await cmdJsInfo(rest[0], jsOpts);
+      break;
+    }
+    case "dl": {
+      if (!rest.length) throw new ArgError("js dl butuh kode embed");
+      const dlOpts = { ...jsOpts, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!flags["keep-ts"] };
+      await cmdJsDl(rest, dlOpts);
+      break;
+    }
+    default: {
+      console.log(jsHelpText());
+      process.exitCode = 2;
+    }
+  }
+}
+
+
+// ── provider bokepi.tv (bokep Indo; unduh video FULL via embed vidara.to) ──
+// bokepi.tv (WordPress) tidak kena DNS-sinkhole lokal -> fetch langsung
+// node:https. Listing: beranda + /page/N, kategori /videos/<cat>/ (+ /page/N/),
+// search /?s=<q> (+ /page/N/?s=<q>). Halaman video berisi
+// <meta itemprop="duration"> dan <iframe src="https://vidara.to/e/<code>">.
+// Resolve video: POST https://vidara.to/api/stream {filecode,device:"web",codecs:[]}
+// -> JSON streaming_url (master m3u8 multi-variant 480x854/720x1280).
+// Segmen HLS dinamai .woff tapi isinya MPEG-TS -> unduh paralel -> ffmpeg concat
+// -> .mp4 valid. Embed host lain (ystream.id dkk) ditolak dengan pesan jelas.
+
+const BI_HOST = "www.bokepi.tv";
+const BI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+/** Fetch via node:https (GET/POST, binary opsional) + follow redirect manual. */
+async function biFetchOnce(url, { method = "GET", headers = {}, body = null, ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
+  const u = new URL(url);
+  const mod = await import("node:https");
+  return new Promise((resolve, reject) => {
+    const h = {
+      "user-agent": BI_UA,
+      "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "accept-language": "id-ID,id;q=0.9,en;q=0.8",
+      ...(ref ? { "referer": ref } : {}),
+      ...headers,
+    };
+    if (body) h["content-length"] = String(Buffer.byteLength(body));
+    const req = mod.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method, headers: h }, (r) => {
+      if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+        r.resume();
+        const nextUrl = new URL(r.headers.location, u).toString();
+        const nextMethod = (r.statusCode === 303 || ((r.statusCode === 301 || r.statusCode === 302) && method === "POST")) ? "GET" : method;
+        resolve(biFetch(nextUrl, { method: nextMethod, headers, body: nextMethod === "GET" ? null : body, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary }));
+        return;
+      }
+      const c = []; r.on("data", (d) => c.push(d));
+      r.on("end", () => {
+        const buf = Buffer.concat(c);
+        resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+/** biFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
+async function biFetch(url, opts = {}) {
+  const retries = opts.retries ?? 3;
+  let lastErr;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const r = await biFetchOnce(url, opts);
+      if (r.status === 429 || r.status >= 500) { lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP"); }
+      else return r;
+    } catch (e) { lastErr = e; }
+    await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
+  }
+  if (lastErr instanceof ScrapeError) throw lastErr;
+  throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+}
+
+/** Parse kartu <article class="thumb-block ..."> dari listing/search. */
+function biParseCards(html) {
+  const items = [], seen = new Set();
+  const re = /<article[^>]*class="[^"]*thumb-block[^"]*"[^>]*>([\s\S]*?)<\/article>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const block = m[0];
+    const href = (block.match(/<a[^>]*href="(https:\/\/www\.bokepi\.tv\/[a-z0-9-]+\/?)"/i) || [])[1];
+    if (!href) continue;
+    const slug = (href.match(/bokepi\.tv\/([^\/?#]+)/i) || [])[1];
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    const title = decodeEntities((block.match(/<a[^>]*title="([^"]*)"/) || [])[1] || (block.match(/<header[^>]*>[\s\S]*?<span>([\s\S]*?)<\/span>/) || [])[1] || slug).replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+    const thumb = (block.match(/data-main-thumb="([^"]+)"/) || [])[1] || (block.match(/<img[^>]*src="([^"]+)"/) || [])[1] || null;
+    const duration = ((block.match(/<span class="duration">[\s\S]*?<\/i>\s*([^<]+)<\/span>/) || [])[1] || "").trim();
+    const url = href.endsWith("/") ? href : href + "/";
+    items.push({ slug, title, thumb, duration, url });
+  }
+  return items;
+}
+
+/** Parse durasi ISO 8601 (P0DT0H17M22S / PT3M59S) jadi detik. */
+function biIsoDurSec(iso) {
+  if (!iso) return null;
+  const m = String(iso).match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
+  if (!m) return null;
+  const sec = (+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+(m[3] || 0)) * 60 + parseFloat(m[4] || 0);
+  return sec > 0 ? Math.round(sec) : null;
+}
+
+/** Parse halaman video bokepi.tv: metadata + iframe embed (vidara.to). */
+function biParseVideoPage(html, pageUrl) {
+  const ogTitle = (html.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1];
+  const rawTitle = ogTitle || (html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
+  const title = decodeEntities(rawTitle).replace(/\s+-\s+BOKEPI$/i, "").replace(/\s+/g, " ").trim();
+  const thumb = (html.match(/<meta[^>]*property="og:image"[^>]*content="([^"]*)"/i) || [])[1] || null;
+  const durationIso = (html.match(/itemprop="duration"[^>]*content="([^"]*)"/i) || [])[1] || null;
+  const iframe = decodeEntities((html.match(/<iframe[^>]*src="([^"]+)"/i) || [])[1] || "");
+  const embedUrl = iframe || null;
+  const vidaraCode = embedUrl ? (embedUrl.match(/^https?:\/\/(?:www\.)?vidara\.to\/e\/([A-Za-z0-9]+)/i) || [])[1] || null : null;
+  return { title, thumb, durationIso, durationSec: biIsoDurSec(durationIso), embedUrl, vidaraCode };
+}
+
+/** Validasi target bi: slug atau URL bokepi.tv -> URL halaman absolut. */
+function biValidateTarget(t) {
+  const s = String(t).trim();
+  if (/^https:\/\/www\.bokepi\.tv\/[a-z0-9-]+\/?$/i.test(s)) return s.replace(/\/$/, "") + "/";
+  if (/^[a-z0-9][a-z0-9-]{2,}$/i.test(s)) return `https://${BI_HOST}/${s.toLowerCase()}/`;
+  throw new ArgError(`target bi harus slug atau URL bokepi.tv: "${s}"`);
+}
+
+/** Ambil slug dari target bi (slug / URL). */
+function biSlugOf(target) {
+  return new URL(biValidateTarget(target)).pathname.replace(/^\/+|\/+$/g, "");
+}
+
+/** Pilih variant m3u8 paling dekat dengan --res (default 720p).
+ * res bisa "480x854" (format --res) atau "720p"; dibandingkan by luas piksel. */
+function biPickBestVariant(variants, res) {
+  if (!variants || !variants.length) return null;
+  let target = 1280 * 720;
+  if (res) {
+    const m = String(res).match(/(\d{2,4})x(\d{2,4})/i);
+    if (m) target = parseInt(m[1], 10) * parseInt(m[2], 10);
+    else {
+      const p = String(res).match(/^(\d{2,4})p$/i);
+      if (p) { const h = parseInt(p[1], 10); target = Math.round(h * (16 / 9)) * h; }
+    }
+  }
+  const scored = variants.map((v) => ({ ...v, area: (v.w || 0) * (v.h || 0), diff: Math.abs((v.w || 0) * (v.h || 0) - target) }));
+  scored.sort((a, b) => a.diff - b.diff || b.area - a.area);
+  return scored[0];
+}
+
+/** Resolve embed vidara.to -> master m3u8 via POST /api/stream. */
+async function biResolveVidara(code) {
+  const payload = JSON.stringify({ filecode: code, device: "web", codecs: [] });
+  const r = await biFetch("https://vidara.to/api/stream", {
+    method: "POST", ref: `https://vidara.to/e/${code}`,
+    headers: { "content-type": "application/json", "origin": "https://vidara.to" },
+    body: payload,
+  });
+  if (!r.ok) throw new ScrapeError(`vidara HTTP ${r.status}`, classifyHttp(r.status));
+  let j;
+  try { j = JSON.parse(r.body); } catch { throw new ScrapeError("response vidara bukan JSON", "E_PARSE"); }
+  if (!j.streaming_url) throw new ScrapeError("streaming_url tak ada di response vidara", "E_PARSE");
+  return { code, embedUrl: `https://vidara.to/e/${code}`, m3u8: j.streaming_url, title: j.title || "", thumb: j.thumbnail || null };
+}
+
+/** Ambil metadata video bokepi.tv + resolve master m3u8. */
+async function biVideo(target) {
+  const u = biValidateTarget(target);
+  const r = await biFetch(u, { ref: `https://${BI_HOST}/` });
+  if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${target}`, "E_NOTFOUND");
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+  const m = biParseVideoPage(r.body, u);
+  if (!m.embedUrl) throw new ScrapeError("iframe embed tak ditemukan di halaman video", "E_PARSE");
+  if (!m.vidaraCode) {
+    const host = (() => { try { return new URL(m.embedUrl).hostname; } catch { return m.embedUrl; } })();
+    throw new ScrapeError(`embed tidak didukung: ${host}`, "E_PARSE");
+  }
+  const v = await biResolveVidara(m.vidaraCode);
+  return {
+    slug: biSlugOf(u), title: m.title || v.title, thumb: m.thumb || v.thumb,
+    duration: m.durationSec, durationIso: m.durationIso,
+    embedUrl: v.embedUrl, code: v.code, m3u8: v.m3u8, pageUrl: u,
+  };
+}
+
+/** Pilih variant m3u8 di master vidara + ambil playlist segmennya. */
+async function biPickVariant(masterUrl, res) {
+  const ref = "https://vidara.to/";
+  const r = await biFetch(masterUrl, { ref });
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} master m3u8`, "E_HTTP");
+  const lines = r.body.split(/\r?\n/).map((l) => l.trim());
+  const variants = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#EXT-X-STREAM-INF:/.test(lines[i])) {
+      const uri = lines[i + 1];
+      if (!uri || uri.startsWith("#")) continue;
+      const rm = lines[i].match(/RESOLUTION=(\d+)x(\d+)/);
+      variants.push({ w: rm ? parseInt(rm[1], 10) : 0, h: rm ? parseInt(rm[2], 10) : 0, uri: new URL(uri, masterUrl).toString() });
+    }
+  }
+  if (!variants.length) return { variantUrl: masterUrl, label: "master", playlist: r.body };
+  const best = biPickBestVariant(variants, res);
+  const vr = await biFetch(best.uri, { ref });
+  if (!vr.ok) throw new ScrapeError(`HTTP ${vr.status} variant m3u8`, "E_HTTP");
+  return { variantUrl: best.uri, label: best.w && best.h ? `${best.w}x${best.h}` : "variant", playlist: vr.body };
+}
+
+/** Unduh video full: variant m3u8 -> segmen (.woff/MPEG-TS) paralel ->
+ * ffmpeg concat -> .mp4 valid. Butuh ffmpeg. */
+async function biDownloadHls(video, outBase, opts = {}) {
+  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh bi butuh ffmpeg", "E_DEP");
+  const pick = await biPickVariant(video.m3u8, opts.res);
+  const ref = "https://vidara.to/";
+  const segs = pick.playlist.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const total = segs.length;
+  if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
+  const segPaths = segs.map((s) => new URL(s, pick.variantUrl).toString());
+  const segDir = outBase + ".segs";
+  fs.mkdirSync(segDir, { recursive: true });
+  const workers = opts.workers ?? 8;
+  let idx = 0, lastPct = -25;
+  const t0 = Date.now();
+  const failed = [];
+  async function dlOne() {
+    while (!STOP) {
+      const i = idx++;
+      if (i >= total) return;
+      const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
+      let ok = false;
+      for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+        if (STOP) break;
+        try {
+          const r = await biFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          if (!r.buf || r.buf.length < 1000) throw new Error("segment terlalu kecil");
+          fs.writeFileSync(name, r.buf);
+          ok = true;
+        } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
+      }
+      if (!ok) failed.push(i + 1);
+      const pct = Math.round((Math.min(idx, total) / total) * 100);
+      if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, dlOne));
+  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
+  const listFile = path.join(segDir, "list.txt");
+  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+  const outMp4 = outBase + ".mp4";
+  const tmpMp4 = outMp4 + ".part";
+  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+  let ferr = "";
+  ff.stderr.on("data", (d) => (ferr += d.toString()));
+  const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
+  const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+  const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+  clearTimeout(ffKill); clearInterval(ffStop);
+  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+  fs.renameSync(tmpMp4, outMp4);
+  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
+  const size = fs.statSync(outMp4).size;
+  if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg, ${pick.label})`);
+  return outMp4;
+}
+
+function biHelpText() {
+  return `provider bokepi.tv (bokep Indo; unduh video FULL via embed vidara.to):
+  node hotjapan-scraper.mjs bi list [page] [--pages N] [--cat <slug>]
+  node hotjapan-scraper.mjs bi search <query> [--pages N]
+  node hotjapan-scraper.mjs bi info <slug|url>
+  node hotjapan-scraper.mjs bi dl <slug|url> [...] [-o DIR] [-w N] [--res WxH] [-k]
+
+  - bi list: video terbaru; --cat <slug> filter kategori
+    (mis. bokep-indo, bokep-jilbab, bokep-jepang)
+  - bi search: cari via ?s=<query> (server-side, berpaginasi)
+  - bi info: metadata (judul, durasi, embed vidara, master m3u8)
+  - bi dl: resolve embed vidara.to -> master m3u8 -> segmen paralel ->
+    ffmpeg -> .mp4; --res WxH pilih variant (default 720p; 480x854/720x1280)
+  - -w N concurrency segmen (default 8); -k/--keep-ts simpan segment
+  - tidak pakai DoH (site tidak di-sinkhole); butuh ffmpeg
+  - -J/--json untuk output mesin; -o DIR out
+  - lihat LEGAL.md sebelum menggunakan`;
+}
+
+async function cmdBiList(startPage, maxPages, opts) {
+  const base = `https://${BI_HOST}`;
+  const cat = opts.cat;
+  const pageUrl = (p) => {
+    if (cat) return p <= 1 ? `${base}/videos/${cat}/` : `${base}/videos/${cat}/page/${p}/`;
+    return p <= 1 ? `${base}/` : `${base}/page/${p}/`;
+  };
+  const raw = [];
+  const seen = new Set();
+  let pages = 0;
+  for (let p = startPage; ; p++) {
+    const drawn = p - startPage + 1;
+    if (maxPages > 0 && drawn > maxPages) break;
+    if (maxPages === 0 && drawn > 100) break; // batas aman
+    const r = await biFetch(pageUrl(p), { ref: base });
+    if (r.status === 404) break;
+    if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+    const cards = biParseCards(r.body);
+    if (!cards.length) break;
+    let fresh = 0;
+    for (const c of cards) { if (!seen.has(c.slug)) { seen.add(c.slug); raw.push(c); fresh++; } }
+    pages++;
+    const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+    if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break; // halaman terakhir lebih pendek / berulang / cap
+    await new Promise((x) => setTimeout(x, DELAY_MS));
+  }
+  const items = raw;
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "bokepi", kind: "list", cat: cat || null, pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!items.length) { console.log("(tidak ada video)"); return; }
+  for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.duration || ""}\t${it.thumb || ""}`);
+}
+
+async function cmdBiSearch(query, maxPages, opts) {
+  const base = `https://${BI_HOST}`;
+  const pageUrl = (p) => p <= 1
+    ? `${base}/?s=${encodeURIComponent(query)}`
+    : `${base}/page/${p}/?s=${encodeURIComponent(query)}`;
+  const raw = [];
+  const seen = new Set();
+  let pages = 0;
+  for (let p = 1; ; p++) {
+    const drawn = p;
+    if (maxPages > 0 && drawn > maxPages) break;
+    if (maxPages === 0 && drawn > 100) break;
+    const r = await biFetch(pageUrl(p), { ref: base });
+    if (r.status === 404) break;
+    if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+    const cards = biParseCards(r.body);
+    let fresh = 0;
+    for (const c of cards) { if (!seen.has(c.slug)) { seen.add(c.slug); raw.push(c); fresh++; } }
+    pages = p;
+    if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+    const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+    if (atCap) break;
+    await new Promise((x) => setTimeout(x, DELAY_MS));
+  }
+  const items = raw;
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "bokepi", kind: "search", query, pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+  for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.duration || ""}\t${it.thumb || ""}`);
+}
+
+async function cmdBiInfo(target, opts) {
+  const v = await biVideo(target);
+  const out = {
+    provider: "bokepi", kind: "info", slug: v.slug, title: v.title,
+    duration: v.duration, durationFmt: xhFmtDur(v.duration), durationIso: v.durationIso,
+    thumb: v.thumb, embedUrl: v.embedUrl, code: v.code, m3u8: v.m3u8, pageUrl: v.pageUrl,
+  };
+  if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+  console.log(`judul   : ${out.title || "-"}`);
+  console.log(`slug    : ${out.slug}`);
+  console.log(`durasi  : ${out.durationFmt || "?"}`);
+  console.log(`embed   : ${out.embedUrl}`);
+  console.log(`m3u8    : ${out.m3u8}`);
+  console.log(`thumb   : ${out.thumb || "-"}`);
+  console.log(`url     : ${out.pageUrl}`);
+}
+
+async function cmdBiDl(targets, opts) {
+  const outDir = opts.out || ".";
+  fs.mkdirSync(outDir, { recursive: true });
+  const workers = opts.workers ?? 8;
+  for (const t of targets) {
+    const v = await biVideo(t);
+    const safe = cleanFileName(v.title || v.slug, v.slug);
+    const outBase = path.join(outDir, `bi-${safe}`);
+    LOG.action(`unduh ${v.title || v.slug} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+    const out = await biDownloadHls(v, outBase, { workers, quiet: opts.quiet, keepTs: opts.keepTs, res: opts.res });
+    LOG.ok(`simpan: ${out}`);
+  }
+}
+
+/** Dispatcher `bi <subcommand>`. */
+async function cmdBi(pos, flags, opts) {
+  const sub = pos[0];
+  const rest = pos.slice(1);
+  const biOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res };
+  if (!sub) { console.log(biHelpText()); process.exitCode = 2; return; }
+  switch (sub) {
+    case "list": {
+      let startPage = 1;
+      const num = rest.find((x) => /^\d+$/.test(x));
+      if (num) {
+        startPage = parseInt(num, 10);
+        if (startPage < 1) throw new ArgError("halaman minimal 1");
+      }
+      await cmdBiList(startPage, flags.pages ?? 0, biOpts);
+      break;
+    }
+    case "search": {
+      if (!rest.length) throw new ArgError("bi search butuh query");
+      await cmdBiSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, biOpts);
+      break;
+    }
+    case "info": {
+      if (!rest.length) throw new ArgError("bi info butuh slug/url");
+      await cmdBiInfo(rest[0], biOpts);
+      break;
+    }
+    case "dl": {
+      if (!rest.length) throw new ArgError("bi dl butuh slug/url");
+      const dlOpts = { ...biOpts, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!flags["keep-ts"] };
+      await cmdBiDl(rest, dlOpts);
+      break;
+    }
+    default: {
+      console.log(biHelpText());
+      process.exitCode = 2;
+    }
+  }
+}
+
 function ask(rl, question) {
 return new Promise((resolve) => {
 let done = false;
@@ -3278,6 +4025,83 @@ TEST_NET = false;
  check(bad instanceof ArgError, "xh: target invalid ditolak");
 }
 
+// ── provider jsubindo.xyz: parser kartu, embed, validasi target ──
+{
+ const cardFixture = `<div class="grid">` +
+  `<a class="card" href="/embed/av4e28020b"><div class="thumb"><img src="https://jsubindo.xyz/u1/af5863.jpg" alt="HTMS-043"></div><div class="info"><div class="title">HTMS-043</div><div class="meta">11,425 view • 02/12/2026</div></div></a>` +
+  `<a class="card" href="/embed/av4e28020b"><div class="title">dup</div></a>` +
+  `<a class="card" href="/embed/9kd685af6d"><div class="thumb"><img src="https://jsubindo.xyz/u1/9kd.jpg" alt="SSIS-029"></div><div class="info"><div class="title">SSIS-029</div><div class="meta">460 view • 27/10/2026</div></div></a>` +
+  `</div>`;
+ const cards = jsParseCards(cardFixture);
+ check(cards.length === 2, "js: parseCards dedup by code");
+ const a = cards[0] || {};
+ check(a.code === "av4e28020b" && a.title === "HTMS-043" && a.thumb === "https://jsubindo.xyz/u1/af5863.jpg" && a.url === "https://jsubindo.xyz/embed/av4e28020b",
+  "js: parseCards field + thumb");
+ const b = cards[1] || {};
+ check(b.code === "9kd685af6d" && b.title === "SSIS-029" && /11,425 view/.test(a.meta || "") && /460 view/.test(b.meta || ""), "js: parseCards item kedua + meta");
+}
+{
+ const html = `<html><head><title>HTMS-043 Sub Indo</title></head><body><script>var src = "\\/s\\/1798156800\\/55b9\\/av4e28020b\\/index.m3u8";</script></body></html>`;
+ const e = jsParseEmbed(html);
+ check(e.title === "HTMS-043 Sub Indo" && e.m3u8 === "https://jsubindo.xyz/s/1798156800/55b9/av4e28020b/index.m3u8",
+  "js: parseEmbed title + unescape m3u8");
+ const e2 = jsParseEmbed(`<title>X</title>`);
+ check(e2.title === "X" && e2.m3u8 === null, "js: parseEmbed tanpa src -> null");
+}
+{
+ check(jsValidateTarget("av4e28020b") === "https://jsubindo.xyz/embed/av4e28020b", "js: kode embed valid");
+ check(jsValidateTarget("https://jsubindo.xyz/embed/av4e28020b") === "https://jsubindo.xyz/embed/av4e28020b", "js: URL embed valid");
+ let bad = null; try { jsValidateTarget("../evil path"); } catch (e) { bad = e; }
+ check(bad instanceof ArgError, "js: target invalid ditolak");
+}
+
+// ── provider bokepi.tv: parser kartu, halaman video, durasi ISO, pilih variant ──
+{
+ const cardFixture = `<div class="videos-list">` +
+  `<article data-video-id="video_1" data-main-thumb="https://imgswipe.com/a.jpg" class="thumb-block video-preview-item post-224335"><a href="https://www.bokepi.tv/hijab-coklat-viral-224335/" title="Hijab Coklat Viral"><div class="post-thumbnail"><img src="https://imgswipe.com/a.jpg" alt="x"><span class="duration"><i class="fa fa-clock-o"></i> 12:26</span></div></a></article>` +
+  `<article data-main-thumb="https://imgswipe.com/b.jpg" class="thumb-block"><a href="https://www.bokepi.tv/zara-full-224320/" title="Zara Full"><div class="post-thumbnail"><span class="duration"><i class="fa fa-clock-o"></i> 17:22</span></div></a></article>` +
+  `<article class="thumb-block"><a href="https://www.bokepi.tv/hijab-coklat-viral-224335/" title="dup"></a></article>` +
+  `</div>`;
+ const cards = biParseCards(cardFixture);
+ check(cards.length === 2, "bi: parseCards dedup by slug");
+ const a = cards[0] || {};
+ check(a.slug === "hijab-coklat-viral-224335" && a.title === "Hijab Coklat Viral" && a.thumb === "https://imgswipe.com/a.jpg" && a.duration === "12:26" && a.url === "https://www.bokepi.tv/hijab-coklat-viral-224335/",
+  "bi: parseCards field + durasi");
+ const b = cards[1] || {};
+ check(b.slug === "zara-full-224320" && b.title === "Zara Full" && b.thumb === "https://imgswipe.com/b.jpg" && b.duration === "17:22", "bi: parseCards item kedua");
+}
+{
+ const html = `<html><head><title>Zara Full - BOKEPI</title>` +
+  `<meta property="og:title" content="Zara Full Tanpa Masker" />` +
+  `<meta property="og:image" content="https://imgswipe.com/z.jpg" />` +
+  `<meta itemprop="duration" content="P0DT0H17M22S" /></head><body>` +
+  `<iframe src="https://vidara.to/e/E03zB69wpVOF" width="640" height="360"></iframe>` +
+  `</body></html>`;
+ const v = biParseVideoPage(html, "https://www.bokepi.tv/zara-full-224320/");
+ check(v.title === "Zara Full Tanpa Masker" && v.thumb === "https://imgswipe.com/z.jpg" && v.durationSec === 1042 && v.durationIso === "P0DT0H17M22S",
+  "bi: parseVideoPage title/thumb/durasi");
+ check(v.embedUrl === "https://vidara.to/e/E03zB69wpVOF" && v.vidaraCode === "E03zB69wpVOF", "bi: parseVideoPage embed vidara");
+ const html2 = `<title>X - BOKEPI</title><iframe src="https://ystream.id/e/abc123/"></iframe>`;
+ const v2 = biParseVideoPage(html2, "https://www.bokepi.tv/x-1/");
+ check(v2.title === "X" && v2.embedUrl === "https://ystream.id/e/abc123/" && v2.vidaraCode === null, "bi: embed host lain -> vidaraCode null");
+}
+{
+ check(biIsoDurSec("P0DT0H17M22S") === 1042 && biIsoDurSec("PT3M59S") === 239 && biIsoDurSec("PT45S") === 45 && biIsoDurSec("P1DT2H") === 93600 && biIsoDurSec("") === null && biIsoDurSec("ngawur") === null,
+  "bi: iso duration -> detik");
+ const vars = [{ w: 480, h: 854, uri: "index_480x854.m3u8" }, { w: 720, h: 1280, uri: "index_720x1280.m3u8" }];
+ check(biPickBestVariant(vars, undefined).w === 720, "bi: variant default 720p -> 720x1280");
+ check(biPickBestVariant(vars, "480x854").w === 480, "bi: --res 480x854 pilih 480x854");
+ check(biPickBestVariant(vars, "1080p").w === 720, "bi: --res 1080p fallback ke terdekat");
+ check(biPickBestVariant([], "720p") === null, "bi: variants kosong -> null");
+}
+{
+ check(biValidateTarget("zara-full-224320") === "https://www.bokepi.tv/zara-full-224320/", "bi: slug valid");
+ check(biValidateTarget("https://www.bokepi.tv/zara-full-224320/") === "https://www.bokepi.tv/zara-full-224320/", "bi: URL valid");
+ check(biSlugOf("zara-full-224320") === "zara-full-224320", "bi: slugOf");
+ let bad = null; try { biValidateTarget("../evil"); } catch (e) { bad = e; }
+ check(bad instanceof ArgError, "bi: target invalid ditolak");
+}
+
 {
 const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-at-"));
 const f1 = path.join(d, "a.txt"), f2 = path.join(d, "b.txt");
@@ -3359,6 +4183,10 @@ commands:
  list [page] · search <q> · info <slug> · dl <slug> [-o DIR] [-w N]
  xh <sub> provider xhamster.com (JAV/global; unduh video FULL):
  list [page] · search <q> · info <id|slug> · dl <id|slug> [--res WxH]
+ js <sub> provider jsubindo.xyz (JAV Sub Indo; unduh video FULL):
+ list [page] · search <q> · info <kode> · dl <kode> [-o DIR] [-w N] [-k]
+ bi <sub> provider bokepi.tv (bokep Indo; unduh video FULL):
+ list [page] · search <q> · info <slug> · dl <slug> [--res WxH] [-w N]
 
 flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
@@ -3373,7 +4201,7 @@ flags download (search/dl):
  -k --keep-ts      simpan .ts juga    -d --delay MS  jeda antar request
  -T --no-thumbs skip thumbnail -f --from F daftar slug (dl)
  -p --pages N batas halaman (search; kb default 1, 0=semua)
- -c --cat <slug> kategori (kb/xh list; --cat filter halaman listing)
+ -c --cat <slug> kategori (kb/xh/bi list; --cat filter halaman listing)
 
 flags anti-block:
  --proxy URL[,URL] daftar proxy (http/https/socks5), rotasi otomatis
@@ -3393,6 +4221,9 @@ catatan:
  - kb unduh video FULL via m3u8 VOD (butuh ffmpeg; semua request lewat DoH)
  - xh unduh video FULL via m3u8 multi-variant (144p-2160p) + ffmpeg;
    tanpa DoH (site tidak di-sinkhole), --res WxH pilih variant
+ - js unduh video FULL via m3u8 VOD (jsubindo.xyz) + ffmpeg; tanpa DoH
+ - bi unduh video FULL via embed vidara.to -> m3u8 multi-variant ->
+   segment paralel -> ffmpeg (bokepi.tv); --res WxH pilih variant
  - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
@@ -3512,6 +4343,14 @@ break;
 }
 case "xh": {
 await cmdXh(pos, flags, dlOpts);
+break;
+}
+case "js": {
+await cmdJs(pos, flags, dlOpts);
+break;
+}
+case "bi": {
+await cmdBi(pos, flags, dlOpts);
 break;
 }
 default: {
