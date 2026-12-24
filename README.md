@@ -55,6 +55,32 @@ node hotjapan-scraper.mjs kb dl <slug> [...] [-o DIR] [-w N]
   segment (default 8); `-k/--keep-ts` simpan segment `.ts` juga.
 - Validasi hasil: tolak file < 64KB / GIF / HTML / m3u8-mentah (jebakan).
 - Butuh `ffmpeg` terpasang buat `kb dl`.
+## Provider xhamster.com
+
+Provider `xhamster.com` (JAV/global) lewat subcommand `xh`. **Bisa unduh
+video full** via m3u8 multi-variant (144p-2160p, AV1+AAC) yang ada di
+halaman video (konfigurasi JSON `sources`). Fetch langsung `node:https`
+(header browser; XHamster tidak kena DNS-sinkhole lokal, jadi tanpa DoH).
+
+```sh
+node hotjapan-scraper.mjs xh list [page] [--pages N] [--cat <slug>]
+node hotjapan-scraper.mjs xh search "kata" [--pages N]
+node hotjapan-scraper.mjs xh info <id|slug|url>
+node hotjapan-scraper.mjs xh dl <id|slug|url> [-o DIR] [--res WxH]
+```
+
+- `xh list` video populer (pencarian kosong); `--cat <slug>` filter kategori
+(mis. `japanese`) via `/categories/<cat>`.
+- `xh search` pakai `/search/videos?k=<q>` (server-side, berpaginasi `&p=N`).
+- `xh info` nampilin judul, durasi, master m3u8; target bisa id polos
+(`xh...`), slug penuh, atau URL - id polos di-redirect 301 ke slug penuh.
+- `xh dl` unduh video full: pilih variant m3u8 (default 720p; `--res 1920x1080`
+untuk 1080p), ffmpeg mengambil segmennya langsung -> `.mp4`.
+- Endpoint `/movies/<id>/download/` dikunci Cloudflare, tapi CDN m3u8-nya
+(`video-nss.xhcdn.com`) terbuka - itulah yang dipake.
+- Validasi hasil sama kayak `kb`; butuh `ffmpeg` terpasang.
+
+
 
 ## Anti-block
 

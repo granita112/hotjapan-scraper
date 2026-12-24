@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.4.0";
+const VERSION = "2.5.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -2330,6 +2330,349 @@ async function cmdKb(pos, flags, opts) {
  }
 }
 
+
+// ── provider xhamster.com (JAV/global; unduh video FULL via multi-variant m3u8) ──
+// XHamster tidak kena DNS-sinkhole lokal, jadi fetch langsung via node:https
+// (header browser normal; Cloudflare tanpa challenge). Halaman video punya
+// konfigurasi JSON "sources": mp4 per kualitas + master m3u8 multi-variant
+// (144p–2160p, AV1+AAC) di video-nss.xhcdn.com. Endpoint /movies/<id>/download/
+// dikunci CF (403), tapi master m3u8 CDN-nya terbuka -> ffmpeg unduh langsung.
+// Alur unduh: halaman video -> master m3u8 -> pilih variant per resolusi ->
+// ffmpeg -i <variant> -> .mp4 (ffmpeg mengambil segmen sendiri).
+
+const XH_HOST = "xhamster.com";
+const XH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+/** Fetch via node:https dengan header browser + follow redirect 3xx manual. */
+async function xhFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5 } = {}) {
+const u = new URL(url);
+const mod = await import("node:https");
+return new Promise((resolve, reject) => {
+const headers = {
+host: u.hostname, "user-agent": XH_UA,
+"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+"accept-language": "en-US,en;q=0.9",
+...(ref ? { "referer": ref } : {}),
+};
+const req = mod.request({ host: u.hostname, port: 443, path: u.pathname + u.search, method: "GET", headers }, (r) => {
+if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+r.resume();
+resolve(xhFetch(new URL(r.headers.location, u).toString(), { ref, timeoutMs, maxRedirects: maxRedirects - 1 }));
+return;
+}
+const c = []; r.on("data", (d) => c.push(d));
+r.on("end", () => resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, body: Buffer.concat(c).toString("utf8") }));
+});
+req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+req.on("error", reject);
+req.end();
+});
+}
+
+/** xhFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
+async function xhFetch(url, opts = {}) {
+const retries = opts.retries ?? 3;
+let lastErr;
+for (let attempt = 0; attempt < retries; attempt++) {
+try {
+const r = await xhFetchOnce(url, opts);
+if (r.status === 429 || r.status >= 500) { lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP"); }
+else return r;
+} catch (e) { lastErr = e; }
+await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
+}
+if (lastErr instanceof ScrapeError) throw lastErr;
+throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+}
+
+/** Parse kartu video <a class="video-thumb__image-container" href="..."> dari
+* halaman listing/search/kategori. Dedup by id xh (awalan -xh... di slug). */
+function xhParseCards(html) {
+const items = [], seen = new Set();
+const re = /<a class="video-thumb__image-container[^"]*"[^>]*href="(https:\/\/xhamster\.com\/videos\/[^"]+)"[^>]*>/g;
+let m;
+while ((m = re.exec(html))) {
+const url = m[1];
+const slug = (url.match(/\/videos\/([^/]+)/) || [])[1];
+const id = slug ? (slug.match(/(xh[A-Za-z0-9]+)$/i) || [])[1] : null;
+if (!id || seen.has(id)) continue;
+seen.add(id);
+const block = html.slice(m.index, m.index + 800);
+const thumb = (block.match(/<img[^>]*src="(https:\/\/ic-[a-z]*vt-nss\.xhcdn\.com\/[^"]+)"/) || block.match(/<img[^>]*src="(https:\/\/[^"]+\.(?:jpg|webp)[^"]*)"/) || [])[1] || null;
+items.push({ id, slug, url, thumb });
+}
+if (!items.length) {
+for (const mm of html.matchAll(/href="(https:\/\/xhamster\.com\/videos\/[a-z0-9-]+-xh[A-Za-z0-9]+)"/g)) {
+const url = mm[1];
+const slug = (url.match(/\/videos\/([^/]+)/) || [])[1];
+const id = slug ? (slug.match(/(xh[A-Za-z0-9]+)$/i) || [])[1] : null;
+if (id && !seen.has(id)) { seen.add(id); items.push({ id, slug, url, thumb: null }); }
+}
+}
+return items;
+}
+
+/** Ekstrak metadata + master m3u8 dari HTML halaman video. */
+function xhParseVideoPage(html, pageUrl) {
+const pathSeg = (pageUrl.match(/\/videos\/([^/?#]+)/) || [])[1] || "";
+const idM = pathSeg.match(/(xh[A-Za-z0-9]+)$/i);
+const id = idM ? idM[1] : (html.match(/"videoId"\s*:\s*"?([a-zA-Z0-9]+)/) || [])[1] || pathSeg;
+const title = (html.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
+const duration = Number((html.match(/"duration"\s*:\s*(\d+)/) || [])[1]) || null;
+const m3u8Master = (html.match(/https:\/\/video-nss\.xhcdn\.com\/[^"'\s]*?multi=[^"'\s]*?\.m3u8/) || [])[0] || null;
+return { id, slug: pathSeg, title: title.trim(), duration, m3u8: m3u8Master, pageUrl };
+}
+
+/** Ambil metadata video. Target: id polos (xh...), slug penuh, atau URL. */
+async function xhVideo(target, ref) {
+const u = target.startsWith("http") ? target : `https://${XH_HOST}/videos/${target}`;
+const r = await xhFetch(u, { ref: `https://${XH_HOST}/` });
+if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${target}`, "E_NOTFOUND");
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+const v = xhParseVideoPage(r.body, r.url || u);
+if (!v.m3u8) throw new ScrapeError("m3u8 tak ditemukan di halaman video", "E_PARSE");
+return v;
+}
+
+/** Validasi target info/dl: id polos / slug penuh / URL -> URL absolut. */
+function xhValidateTarget(t) {
+const s = String(t).trim();
+if (/^https:\/\/xhamster\.com\/videos\/[a-z0-9-]+-xh[a-z0-9]+/i.test(s)) return s;
+if (/^xh[a-z0-9]{4,}$/i.test(s)) return `https://${XH_HOST}/videos/${s}`;
+if (/^[a-z0-9][a-z0-9-]*-xh[a-z0-9]+$/i.test(s)) return `https://${XH_HOST}/videos/${s}`;
+throw new ArgError(`target xh harus id (xh...), slug penuh, atau URL: "${s}"`);
+}
+
+/** Format durasi detik -> mm:ss / h:mm:ss. */
+function xhFmtDur(sec) {
+if (sec === null || sec === undefined || Number.isNaN(sec)) return "";
+sec = Math.round(Number(sec));
+const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/** Pilih variant m3u8 terdekat dengan resolusi target (default 720p).
+* res bisa "1280x720" (format --res) atau "720p". */
+async function xhPickVariant(masterUrl, res) {
+let height = 720;
+if (res) {
+const m = String(res).match(/x(\d{2,4})$/i);
+if (m) height = parseInt(m[1], 10);
+else { const p = String(res).match(/^(\d{2,4})p$/i); if (p) height = parseInt(p[1], 10); }
+}
+const r = await xhFetch(masterUrl, { ref: `https://${XH_HOST}/` });
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} master m3u8`, "E_HTTP");
+const lines = r.body.split(/\r?\n/).map((l) => l.trim());
+const variants = [];
+for (let i = 0; i < lines.length; i++) {
+if (/^#EXT-X-STREAM-INF:/.test(lines[i])) {
+const uri = lines[i + 1];
+if (!uri || uri.startsWith("#")) continue;
+const rm = lines[i].match(/RESOLUTION=(\d+)x(\d+)/);
+variants.push({ h: rm ? parseInt(rm[2], 10) : 0, uri });
+}
+}
+if (!variants.length) return { variantUrl: masterUrl, h: height, isMaster: true };
+variants.sort((a, b) => Math.abs(a.h - height) - Math.abs(b.h - height) || a.h - b.h);
+const best = variants[0];
+return { variantUrl: new URL(best.uri, masterUrl).toString(), h: best.h, isMaster: false };
+}
+
+/** Unduh video full via ffmpeg langsung dari m3u8 (ffmpeg ambil segmen).
+* Butuh ffmpeg; output .mp4 divalidasi (bukan HTML/jebakan). */
+async function xhDownloadHls(video, outBase, opts = {}) {
+if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh xh butuh ffmpeg", "E_DEP");
+const pick = await xhPickVariant(video.m3u8, opts.res);
+const outMp4 = outBase + ".mp4";
+const tmpMp4 = outMp4 + ".part";
+const UA_HDR = `Referer: https://${XH_HOST}/\r\nUser-Agent: ${XH_UA}\r\n`;
+const ff = spawn("ffmpeg", ["-y", "-user_agent", XH_UA, "-headers", UA_HDR, "-i", pick.variantUrl, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+let ferr = "";
+let lastPct = -25;
+const durSec = video.duration;
+ff.stderr.on("data", (d) => {
+ferr += d.toString();
+if (durSec && !opts.quiet) {
+const t = d.toString().match(/time=(\d+):(\d+):(\d+)/g);
+if (t) {
+const ss = t[t.length - 1].match(/time=(\d+):(\d+):(\d+)/);
+const sec = +ss[1] * 3600 + +ss[2] * 60 + +ss[3];
+const pct = Math.min(100, Math.round((sec / durSec) * 100));
+if (pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}%`); }
+}
+}
+});
+const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+clearInterval(ffStop);
+if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+fs.renameSync(tmpMp4, outMp4);
+const size = fs.statSync(outMp4).size;
+if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${pick.isMaster ? "master" : pick.h + "p"})`);
+return outMp4;
+}
+
+function xhHelpText() {
+return `provider xhamster.com (JAV/global; unduh video FULL):
+node hotjapan-scraper.mjs xh list [page] [--pages N] [--cat <slug>]
+node hotjapan-scraper.mjs xh search <query> [--pages N]
+node hotjapan-scraper.mjs xh info <id|slug|url>
+node hotjapan-scraper.mjs xh dl <id|slug|url> [-o DIR] [--res WxH]
+
+- xh list: video populer (search kosong); --cat <slug> filter kategori
+ (mis. japanese) via /categories/<cat>
+- xh search: /search/videos?k=<q>; --pages N (0=semua, maks 100)
+- xh info: metadata (judul, durasi, m3u8 master); target bisa id polos
+ (xh...), slug penuh, atau URL
+- xh dl: unduh video full (m3u8 multi-variant -> ffmpeg -> .mp4);
+ --res WxH pilih variant (default 720p; tersedia 144p-2160p)
+- tidak pakai DoH (site tidak di-sinkhole); butuh ffmpeg
+- -J/--json untuk output mesin; -o DIR out
+- lihat LEGAL.md sebelum menggunakan`;
+}
+
+async function cmdXhList(startPage, maxPages, opts) {
+const base = `https://${XH_HOST}`;
+const cat = opts.cat;
+const pageUrl = (p) => {
+if (cat) return p <= 1 ? `${base}/categories/${cat}` : `${base}/categories/${cat}?p=${p}`;
+return p <= 1 ? `${base}/search/videos?k=` : `${base}/search/videos?k=&p=${p}`;
+};
+const raw = [];
+let pages = 0;
+for (let p = startPage; ; p++) {
+const drawn = p - startPage + 1;
+if (maxPages > 0 && drawn > maxPages) break;
+if (maxPages === 0 && drawn > 100) break; // batas aman
+const r = await xhFetch(pageUrl(p), { ref: base });
+if (r.status === 404) break;
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+const cards = xhParseCards(r.body);
+if (!cards.length) break;
+for (const c of cards) raw.push(c);
+pages++;
+const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+if (atCap) break;
+await new Promise((x) => setTimeout(x, DELAY_MS));
+}
+const seen = new Set();
+const items = [];
+for (const it of raw) {
+if (seen.has(it.id)) continue;
+seen.add(it.id);
+items.push(it);
+}
+if (opts.json) {
+console.log(JSON.stringify({ provider: "xhamster", kind: "list", cat: cat || null, pages, total: items.length, items }, null, 2));
+return;
+}
+if (!items.length) { console.log("(tidak ada video)"); return; }
+for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+}
+
+async function cmdXhSearch(query, maxPages, opts) {
+const base = `https://${XH_HOST}`;
+const pageUrl = (p) => p <= 1
+? `${base}/search/videos?k=${encodeURIComponent(query)}`
+: `${base}/search/videos?k=${encodeURIComponent(query)}&p=${p}`;
+const raw = [];
+const seen = new Set();
+let pages = 0;
+for (let p = 1; ; p++) {
+const drawn = p;
+if (maxPages > 0 && drawn > maxPages) break;
+if (maxPages === 0 && drawn > 100) break;
+const r = await xhFetch(pageUrl(p), { ref: base });
+if (r.status === 404) break;
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+const cards = xhParseCards(r.body);
+let fresh = 0;
+for (const c of cards) { if (!seen.has(c.id)) { seen.add(c.id); raw.push(c); fresh++; } }
+pages = p;
+if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+if (atCap || (p > 1 && fresh === 0)) break;
+await new Promise((x) => setTimeout(x, DELAY_MS));
+}
+const items = raw;
+if (opts.json) {
+console.log(JSON.stringify({ provider: "xhamster", kind: "search", query, pages, total: items.length, items }, null, 2));
+return;
+}
+if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+}
+
+async function cmdXhInfo(target, opts) {
+const v = await xhVideo(xhValidateTarget(target), `https://${XH_HOST}/`);
+const out = {
+provider: "xhamster", kind: "info", id: v.id, slug: v.slug, title: v.title,
+m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), pageUrl: v.pageUrl,
+};
+if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+console.log(`judul : ${out.title || "-"}`);
+console.log(`id : ${out.id}`);
+console.log(`slug : ${out.slug}`);
+console.log(`durasi : ${out.durationFmt || "?"}`);
+console.log(`m3u8 : ${out.m3u8}`);
+console.log(`url : ${out.pageUrl}`);
+}
+
+async function cmdXhDl(targets, opts) {
+const outDir = opts.out || ".";
+fs.mkdirSync(outDir, { recursive: true });
+for (const t of targets) {
+const url = xhValidateTarget(t);
+const v = await xhVideo(url, `https://${XH_HOST}/`);
+const safe = cleanFileName(v.title || v.slug, v.id);
+const outBase = path.join(outDir, `xh-${safe}`);
+LOG.action(`unduh ${v.title || v.id} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+const out = await xhDownloadHls(v, outBase, { res: opts.res, quiet: opts.quiet });
+LOG.ok(`simpan: ${out}`);
+}
+}
+
+/** Dispatcher `xh <subcommand>`. */
+async function cmdXh(pos, flags, opts) {
+const sub = pos[0];
+const rest = pos.slice(1);
+const xhOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || "." };
+if (!sub) { console.log(xhHelpText()); process.exitCode = 2; return; }
+switch (sub) {
+case "list": {
+let startPage = 1;
+const num = rest.find((x) => /^\d+$/.test(x));
+if (num) {
+startPage = parseInt(num, 10);
+if (startPage < 1) throw new ArgError("halaman minimal 1");
+}
+await cmdXhList(startPage, flags.pages ?? 0, xhOpts);
+break;
+}
+case "search": {
+if (!rest.length) throw new ArgError("xh search butuh query");
+await cmdXhSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, xhOpts);
+break;
+}
+case "info": {
+if (!rest.length) throw new ArgError("xh info butuh id/slug/url");
+await cmdXhInfo(rest[0], xhOpts);
+break;
+}
+case "dl": {
+if (!rest.length) throw new ArgError("xh dl butuh id/slug/url");
+await cmdXhDl(rest, xhOpts);
+break;
+}
+default: {
+console.log(xhHelpText());
+process.exitCode = 2;
+}
+}
+}
+
 function ask(rl, question) {
 return new Promise((resolve) => {
 let done = false;
@@ -2913,6 +3256,28 @@ TEST_NET = false;
  check(bad instanceof ArgError, "kb: slug invalid ditolak");
 }
 
+// ── provider xhamster.com: parser kartu, durasi, validasi target ──
+{
+ const cardFixture = `<a class="video-thumb__image-container" data-role="thumb-link" href="https://xhamster.com/videos/foo-bar-xhABC12" data-previewvideo="x"><img class="thumb-image-container__image" src="https://ic-vt-nss.xhcdn.com/a/xyz/1280x720.1.jpg"></a>` +
+ `<a class="video-thumb__image-container" href="https://xhamster.com/videos/foo-bar-xhABC12"></a>` +
+ `<a class="video-thumb__image-container" href="https://xhamster.com/videos/baz-qux-xhDEF34"></a>`;
+ const cards = xhParseCards(cardFixture);
+ check(cards.length === 2, "xh: parseCards dedup by id");
+ const a = cards[0] || {};
+ check(a.id === "xhABC12" && a.slug === "foo-bar-xhABC12" && a.thumb && /ic-vt-nss/.test(a.thumb),
+ "xh: parseCards field + thumb");
+}
+{
+ check(xhFmtDur(2797) === "46:37" && xhFmtDur(59) === "0:59" && xhFmtDur(3600) === "1:00:00" && xhFmtDur(null) === "",
+ "xh: fmtDur detik -> mm:ss / h:mm:ss");
+}
+{
+ check(xhValidateTarget("xhf9Fyf") === "https://xhamster.com/videos/xhf9Fyf", "xh: id polos valid");
+ check(xhValidateTarget("a-title-slug-xhZz999") === "https://xhamster.com/videos/a-title-slug-xhZz999", "xh: slug penuh valid");
+ let bad = null; try { xhValidateTarget("bukan video"); } catch (e) { bad = e; }
+ check(bad instanceof ArgError, "xh: target invalid ditolak");
+}
+
 {
 const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-at-"));
 const f1 = path.join(d, "a.txt"), f2 = path.join(d, "b.txt");
@@ -2992,6 +3357,8 @@ commands:
  selftest          unit + net test (mock server, offline)
  kb <sub> provider kingbokep.tv (bokep Indo; unduh video FULL):
  list [page] · search <q> · info <slug> · dl <slug> [-o DIR] [-w N]
+ xh <sub> provider xhamster.com (JAV/global; unduh video FULL):
+ list [page] · search <q> · info <id|slug> · dl <id|slug> [--res WxH]
 
 flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
@@ -3006,7 +3373,7 @@ flags download (search/dl):
  -k --keep-ts      simpan .ts juga    -d --delay MS  jeda antar request
  -T --no-thumbs skip thumbnail -f --from F daftar slug (dl)
  -p --pages N batas halaman (search; kb default 1, 0=semua)
- -c --cat <slug> kategori (kb list; --cat filter halaman listing)
+ -c --cat <slug> kategori (kb/xh list; --cat filter halaman listing)
 
 flags anti-block:
  --proxy URL[,URL] daftar proxy (http/https/socks5), rotasi otomatis
@@ -3024,6 +3391,8 @@ catatan:
  - Ctrl+C saat unduh: cache tersimpan; lanjutkan dengan --resume
  - Node >= 18; ffmpeg opsional (mux .mp4); chafa opsional (thumbnail non-kitty)
  - kb unduh video FULL via m3u8 VOD (butuh ffmpeg; semua request lewat DoH)
+ - xh unduh video FULL via m3u8 multi-variant (144p-2160p) + ffmpeg;
+   tanpa DoH (site tidak di-sinkhole), --res WxH pilih variant
  - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
@@ -3139,6 +3508,10 @@ break;
 }
 case "kb": {
 await cmdKb(pos, flags, dlOpts);
+break;
+}
+case "xh": {
+await cmdXh(pos, flags, dlOpts);
 break;
 }
 default: {
