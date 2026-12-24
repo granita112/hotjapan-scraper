@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.3.0";
+const VERSION = "2.4.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -76,12 +76,6 @@ const LANG_CHOICES = LANGS.split("|");
 const CDN_HOSTS = ((process.env.HOTJAPAN_CDN_HOSTS ?? process.env.MISSAV_CDN_HOSTS) ?
 (process.env.HOTJAPAN_CDN_HOSTS ?? process.env.MISSAV_CDN_HOSTS).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
 : ["surrit.com"]);
-// Provider metadata rumahporno (bukan host video): listing, suggestions,
-// thumbnail same-origin, dan redirect /rpo/ + /katalog/. Override via env.
-const RP_HOST = (process.env.HOTJAPAN_RP_HOST || "rumahporno.com")
-.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-const RP_HOST_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const RP_VIDEO_ID_RE = /^\d{1,9}$/;
 let TEST_NET = false;
 
 function escapeRegExp(s) {
@@ -522,7 +516,6 @@ const u = new URL(url);
 const h = u.hostname.toLowerCase();
 if (MIRRORS.includes(h)) return;
 if (CDN_HOSTS.some((d) => h === d || h.endsWith("." + d))) return;
-if (RP_HOST && h === RP_HOST) return;
 if (TEST_NET && (h === "127.0.0.1" || h === "localhost")) return;
 throw new ScrapeError(`target URL tidak diizinkan: ${u.origin}`, "E_URL");
 }
@@ -1957,1273 +1950,384 @@ STOP = false;
 }
 }
 
-// ── provider rumahporno (metadata, tanpa unduh video) ────────────
-// rumahporno bukan host video; yang bisa diambil: listing/tag, suggestions,
-// thumbnail same-origin, dan tujuan redirect /rpo/ + /katalog/. Semua request
-// lewat req() + allowlist RP_HOST; redirect tidak pernah di-follow otomatis.
+// ── provider kingbokep.tv (bokep Indo; unduh video FULL via HLS/m3u8) ──
+// Semua site bokep Indo kena DNS-sinkhole lokal (internetpositif.ioh.co.id),
+// jadi semua request lewat DoH (Cloudflare/DNS-Google) + node:https langsung
+// ke IP hasil resolusi, pakai header Host. Tidak butuh headless/puppeteer.
+// Alur unduh: halaman /view/<slug>/ punya JSON-LD VideoObject berisi m3u8 (VOD)
+// -> segment .ts diunduh paralel -> ffmpeg concat -> .mp4 valid.
 
-function rpOrigin() {
-if (!RP_HOST_RE.test(RP_HOST)) throw new ScrapeError(`host rumahporno tidak valid: ${RP_HOST}`, "E_URL");
-return `https://${RP_HOST}`;
-}
+const KB_HOST = "kingbokep.tv";
 
-/**
- * Bangun URL absolut rumahporno dari path internal (divalidasi ketat).
- * @param {string} pathname
- * @returns {string}
- */
-function rpUrl(pathname) {
-if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.startsWith("//")
-|| /[\x00-\x1f\\]/.test(pathname))
-throw new ScrapeError("path rumahporno tidak valid", "E_URL");
-const u = new URL(rpOrigin() + pathname);
-if (u.protocol !== "https:" || u.hostname.toLowerCase() !== RP_HOST)
-throw new ScrapeError(`origin rumahporno tidak diizinkan: ${u.origin}`, "E_URL");
-return u.toString();
-}
-
-/**
- * Pastikan URL (mis. header Location) tetap di origin rumahporno.
- * @param {string} url
- * @returns {URL}
- */
-function assertRpUrl(url) {
-let u;
-try { u = new URL(url, rpOrigin()); } catch { throw new ScrapeError("URL rumahporno tidak valid", "E_URL"); }
-if (u.protocol !== "https:" || u.hostname.toLowerCase() !== RP_HOST || (u.port && u.port !== "443"))
-throw new ScrapeError(`redirect rumahporno ke host asing diblok: ${u.origin}`, "E_URL");
-return u;
-}
-
-/**
- * @param {"html"|"json"|"image"} [kind]
- * @param {string|null} [referer]
- */
-function rpHeaders(kind = "html", referer = null) {
-const p = getProfile();
-const h = { "User-Agent": p.ua, "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7" };
-if (p.brands) {
-h["sec-ch-ua"] = p.brands;
-h["sec-ch-ua-mobile"] = p.mobile ?? "?0";
-h["sec-ch-ua-platform"] = p.platform;
-}
-if (kind === "json") {
-h["Accept"] = "application/json, text/plain, */*";
-h["Sec-Fetch-Site"] = referer ? "same-origin" : "none";
-h["Sec-Fetch-Mode"] = "cors";
-h["Sec-Fetch-Dest"] = "empty";
-if (referer) h["Referer"] = referer;
-} else if (kind === "image") {
-h["Accept"] = CDN_ACCEPT_IMG;
-h["Sec-Fetch-Site"] = "same-origin";
-h["Sec-Fetch-Mode"] = "no-cors";
-h["Sec-Fetch-Dest"] = "image";
-h["Referer"] = referer || `${rpOrigin()}/`;
-} else {
-h["Accept"] = p.accept || CHROME_ACCEPT;
-h["Upgrade-Insecure-Requests"] = "1";
-h["Sec-Fetch-Site"] = referer ? "same-origin" : "none";
-h["Sec-Fetch-Mode"] = "navigate";
-h["Sec-Fetch-User"] = "?1";
-h["Sec-Fetch-Dest"] = "document";
-if (referer) h["Referer"] = referer;
-}
-return h;
-}
-
-/**
- * GET ke rumahporno dengan redirect manual, rotasi fingerprint saat 403/429/503.
- * @param {string} pathname
- * @param {{kind?:string, referer?:string|null, timeoutMs?:number}} [opts]
- * @returns {Promise<Response>}
- */
-async function rpFetch(pathname, opts = {}) {
-const url = rpUrl(pathname);
-const kind = opts.kind || "html";
-const timeoutMs = opts.timeoutMs ?? 20000;
-let lastErr = null;
-for (let attempt = 0; attempt < 3; attempt++) {
-if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-try {
-const r = await req(url, { headers: rpHeaders(kind, opts.referer ?? null), redirect: "manual" }, timeoutMs);
-if (r.status === 429) {
-const ra = retryAfterMs(r);
-const wait = Math.min(60000, Math.max(ra || 1500, 1500) * (attempt + 1));
-rotateFingerprint();
-try { await r.body?.cancel(); } catch { }
-if (attempt < 2) {
-LOG.debug(`rp: 429, tunggu ${Math.round(wait / 1000)}s`);
-await sleep(wait);
-continue;
-}
-} else if (r.status === 403 || r.status === 451 || r.status === 503) {
-rotateFingerprint();
-try { await r.body?.cancel(); } catch { }
-if (attempt < 2) { await sleepJitter(400 * (attempt + 1)); continue; }
-}
-return r;
-} catch (e) {
-if (e instanceof ScrapeError && e.code === "E_URL") throw e;
-if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-lastErr = e;
-if (attempt < 2) { await sleepJitter(400 * (attempt + 1)); continue; }
-}
-}
-throw lastErr ?? new ScrapeError("request rumahporno gagal", "E_NET");
-}
-
-/**
- * @param {string} pathname
- * @param {string|null} [referer]
- * @returns {Promise<string>}
- */
-async function rpGetHtml(pathname, referer = null) {
-const r = await rpFetch(pathname, { kind: "html", referer });
-if (r.status !== 200) {
-const status = r.status;
-try { await r.body?.cancel(); } catch { }
-throw new ScrapeError(`HTTP ${status} (${pathname})`, classifyHttp(status), { status });
-}
-const text = await r.text();
-if (looksChallenge(text)) throw new ScrapeError(`respons rumahporno mirip challenge (${pathname})`, "E_NET");
-return text;
-}
-
-/**
- * @param {string} pathname
- * @returns {Promise<object>}
- */
-async function rpGetJson(pathname) {
-const r = await rpFetch(pathname, { kind: "json", referer: rpOrigin() + "/" });
-const text = await r.text();
-if (r.status !== 200) throw new ScrapeError(`HTTP ${r.status} (${pathname})`, classifyHttp(r.status), { status: r.status });
-try { return JSON.parse(text); } catch { throw new ScrapeError("respons rumahporno bukan JSON valid", "E_NET"); }
-}
-
-async function fetchRpThumb(item) {
-if (!item?.thumb) return null;
-try {
-const u = assertRpUrl(item.thumb);
-const r = await rpFetch(u.pathname, { kind: "image", referer: rpOrigin() + "/terbaru/" });
-if (r.status !== 200) { try { await r.body?.cancel(); } catch { } return null; }
-const ct = (r.headers.get("content-type") || "").toLowerCase();
-const buf = Buffer.from(await r.arrayBuffer());
-if (!ct.startsWith("image/") || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
-return buf;
-} catch { return null; }
-}
-
-async function renderRpThumb(item) {
-const img = await fetchRpThumb(item);
-if (img) await renderImageBuffer(img, item?.id || "rp");
-}
-
-function stripHtml(s) {
-return decodeEntities(String(s).replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
-}
-
-function htmlAttr(tag, name) {
-const re = new RegExp(`(?:^|\\s)${escapeRegExp(name)}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
-const m = re.exec(tag);
-return m ? decodeEntities(m[1] ?? m[2]) : null;
-}
-
-/**
- * Mapping ID video partner -> path thumbnail same-origin.
- * ID 8 digit "AB CDE FGH" dipad ke 9 digit lalu dipecah 3-3-3.
- * @param {string} id
- * @returns {string}
- */
-function rpThumbPath(id) {
-const s = String(id);
-if (!RP_VIDEO_ID_RE.test(s)) throw new ArgError(`id video tidak valid: ${id} (harus 1-9 digit angka)`);
-const p = s.padStart(9, "0");
-return `/t/${p.slice(0, 3)}/${p.slice(3, 6)}/${p.slice(6, 9)}.jpg`;
-}
-
-/**
- * Parse kartu video dari halaman listing/tag rumahporno.
- * @param {string} html
- * @returns {{id:string|null, title:string, dur:string|null, project:string|null, thumb:string|null, redirect:string, tags:{name:string,slug:string}[]}[]}
- */
-function parseRpCards(html) {
-const items = [];
-const seen = new Set();
-const parts = String(html).split(/<li\s+class="tmb__item[^"]*"\s*>/i).slice(1);
-for (const part of parts) {
-const block = part.split(/<\/li>/i)[0];
-const linkTag = /<a\b[^>]*\bhref\s*=\s*["'][^"']*\/rpo\/[^"']+["'][^>]*>/i.exec(block);
-if (!linkTag) continue;
-const href = htmlAttr(linkTag[0], "href");
-if (!href) continue;
-let redirect = null;
-try {
-const u = new URL(href, rpOrigin());
-if (u.protocol === "https:" && u.hostname.toLowerCase() === RP_HOST && /^\/rpo\/[A-Za-z0-9_-]+$/.test(u.pathname))
-redirect = u.pathname;
-} catch { }
-if (!redirect || seen.has(redirect)) continue;
-seen.add(redirect);
-const imgTag = /<img\b[^>]*>/i.exec(block)?.[0] ?? "";
-const id = (htmlAttr(imgTag, "data-original-video-id") ?? "").trim() || null;
-let thumb = null;
-const src = htmlAttr(imgTag, "src");
-if (src) {
-try {
-const u = new URL(src, rpOrigin());
-if (u.protocol === "https:" && u.hostname.toLowerCase() === RP_HOST) thumb = u.toString();
-} catch { }
-}
-if (!thumb && id && RP_VIDEO_ID_RE.test(id)) {
-try { thumb = rpUrl(rpThumbPath(id)); } catch { }
-}
-const title = stripHtml(/<p\b[^>]*class="tmb__item-text"[^>]*>([\s\S]*?)<\/p>/i.exec(block)?.[1] ?? "");
-const dur = stripHtml(/<span\b[^>]*class="rd"[^>]*>([\s\S]*?)<\/span>/i.exec(block)?.[1] ?? "") || null;
-const project = (htmlAttr(imgTag, "data-cl-name") ?? "").trim() || null;
-const tags = [];
-const tagsBlock = /<div\b[^>]*class="tags"[^>]*>([\s\S]*?)<\/div>/i.exec(block)?.[1] ?? "";
-for (const m of tagsBlock.matchAll(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
-try {
-const u = new URL(m[1], rpOrigin());
-const sm = /^\/terbaik-([a-z0-9-]+)-tubes\/$/.exec(u.pathname);
-const name = stripHtml(m[2]);
-if (sm && name) tags.push({ name, slug: sm[1] });
-} catch { }
-}
-items.push({ id: id || null, title, dur: dur || null, project, thumb, redirect, tags });
-}
-return items;
-}
-
-/**
- * Validasi input perintah `rp resolve`: token /rpo/, path /rpo/|/katalog/, atau URL.
- * @param {string} input
- * @returns {string} path internal
- */
-function rpResolvePath(input) {
-const raw = String(input ?? "").trim();
-if (!raw || raw.length > 800) throw new ArgError("token/path rumahporno tidak valid");
-let pathname;
-if (/^https?:\/\//i.test(raw)) {
-let u;
-try { u = new URL(raw); } catch { throw new ArgError("URL rumahporno tidak valid"); }
-if (u.protocol !== "https:" || u.hostname.toLowerCase() !== RP_HOST || u.username || u.password || (u.port && u.port !== "443"))
-throw new ArgError(`URL harus origin ${RP_HOST} (https)`);
-pathname = u.pathname;
-} else if (raw.startsWith("/")) {
-pathname = raw;
-} else if (/^[A-Za-z0-9_-]+$/.test(raw)) {
-pathname = `/rpo/${raw}`;
-} else {
-throw new ArgError("token/path rumahporno tidak valid");
-}
-if (/^\/rpo\/[A-Za-z0-9_-]{1,512}$/.test(pathname)) return pathname;
-if (/^\/katalog\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:\/)?$/i.test(pathname))
-return pathname.endsWith("/") ? pathname : `${pathname}/`;
-throw new ArgError("token/path rumahporno tidak valid (contoh: token /rpo/, /katalog/domain.com/)");
-}
-
-function validateRpPage(s) {
-if (!/^\d{1,4}$/.test(String(s))) throw new ArgError("nomor halaman tidak valid");
-const n = parseInt(s, 10);
-if (n < 1 || n > 1000) throw new ArgError("nomor halaman harus 1-1000");
-return n;
-}
-
-async function rpPrintItems(items, opts = {}) {
-const itemDelay = Math.max(400, DELAY_MS >> 2);
-for (let i = 0; i < items.length; i++) {
-const it = items[i];
-console.log(`${i + 1} ${it.id ?? "-"} ${it.dur ?? "--:--"}${it.project ? ` [${it.project}]` : ""}`);
-console.log(` ${it.title}`);
-if (it.thumb) console.log(` thumb: ${it.thumb}`);
-if (opts.thumbs && !STOP) await renderRpThumb(it);
-if (i < items.length - 1 && !STOP) await paceJitter(itemDelay);
-}
-}
-
-function rpHelpText() {
-return `provider rumahporno (metadata + thumbnail + unduh video partner):
- node hotjapan-scraper.mjs rp list [page] [--pages N] [--dl]
- node hotjapan-scraper.mjs rp search <query> [--pages N] [--dl]
- node hotjapan-scraper.mjs rp suggest <query>
- node hotjapan-scraper.mjs rp thumb <video-id> [...] [-o DIR]
- node hotjapan-scraper.mjs rp resolve <token|path|url> [...]
- node hotjapan-scraper.mjs rp dl <token|path> [...] [-o DIR]
-
-catatan:
- - rp list/search default 1 halaman; --pages N (0 = semua, maks 100)
- - preview thumbnail (kitty/chafa) + jeda per item; -T skip thumbnail
- - TTY: prompt pilih nomor; --dl aktifkan download video partner
- - Ctrl+C saat list/search berhenti dulu, lalu masuk prompt pilih nomor
- - delay ikut -d/--delay (default 2000ms); --json nggak render thumbnail
- - rp search: /pn?q= -> halaman tag kanonik /terbaik-<slug>-tubes/
- - kalau tag utuh nggak ada, rp search fallback ke kata per kata (page 1)
- - --json menyertakan field redirect /rpo/ per item
- - rp resolve cuma membaca header Location; URL partner tidak di-follow
- - thumbnail disimpan sebagai rp-<id>.jpg di --out (default: .)
- - rp dl: unduh video dari partner (MP4 langsung / m3u8 via ffmpeg)
- - rumahporno bukan host video; rp dl fetch dari domain partner
- - env HOTJAPAN_RP_HOST (default: ${RP_HOST})`;
-}
-
-async function rpShowPartner(item) {
-if (!item?.redirect) throw new ScrapeError("redirect tidak tersedia", "E_NOTFOUND");
-const r = await rpFetch(item.redirect, { kind: "html", referer: rpOrigin() + "/" });
-const status = r.status, loc = r.headers.get("location");
-try { await r.body?.cancel(); } catch { }
-if (status < 300 || status >= 400) throw new ScrapeError(`HTTP ${status} (bukan redirect)`, classifyHttp(status), { status });
-if (!loc) throw new ScrapeError("redirect tanpa Location", "E_NET");
-let target = loc;
-try { target = new URL(loc, rpOrigin()).toString(); } catch { }
-console.log(` ${target}`);
-}
-
-async function rpPickLoop(items, opts = {}) {
-if (!items.length || !process.stdin.isTTY || !process.stdout.isTTY) {
-SIGINT_MODE = "exit";
-return;
-}
-STOP = false;
-const dlMode = !!opts.dl;
-while (true) {
-SIGINT_MODE = "prompt";
-const picks = await pickNumbers(items.length, dlMode ? "pilih nomor (download)" : "pilih nomor");
-if (!picks.length) { LOG.note("keluar"); SIGINT_MODE = "exit"; return; }
-SIGINT_MODE = "download";
-CUR_CTL = new AbortController();
-for (const n of picks) {
-if (STOP) break;
-const it = items[n - 1];
-if (dlMode) {
-LOG.action(`(${n}) ${it.id} — download`);
-try { await rpDlItem(it, { ...opts, out: opts.out || "." }); } catch (e) { LOG.err(`${it.id}: ${e.message}`); }
-} else {
-LOG.action(`(${n}) ${it.id} — resolve link partner`);
-try { await rpShowPartner(it); } catch (e) { LOG.err(`${it.id}: ${e.message}`); }
-}
-}
-CUR_CTL = null;
-STOP = false;
-}
-}
-
-/**
- * @param {number} startPage
- * @param {number} maxPages 0 = semua (maks 100)
- * @param {{json?:boolean}} opts
- */
-async function cmdRpList(startPage, maxPages, opts) {
-SIGINT_MODE = "search";
-const items = [];
-const seen = new Set();
-let page = startPage, fetched = 0;
-while (!STOP && fetched < 100 && page <= 1000 && (maxPages === 0 || fetched < maxPages)) {
-const path = page === 1 ? "/terbaru/" : `/terbaru/page/${page}/`;
-const html = await rpGetHtml(path, rpOrigin() + "/");
-const cards = parseRpCards(html);
-if (!cards.length) break;
-for (const it of cards) {
-const key = it.id || it.redirect;
-if (seen.has(key)) continue;
-seen.add(key);
-items.push(it);
-}
-fetched++;
-if (!opts.json) LOG.note(`page ${page}: ${cards.length} hasil`);
-if (STOP) break;
-if (maxPages !== 0 && fetched >= maxPages) break;
-if (fetched >= 100) break;
-page++;
-await paceJitter(DELAY_MS);
-}
-if (opts.json) {
-console.log(JSON.stringify({ provider: "rumahporno", kind: "list", page: startPage, pages: fetched, total: items.length, items }, null, 2));
-SIGINT_MODE = "exit";
-return;
-}
-if (STOP) LOG.warn(`dihentikan — ${items.length} hasil terkumpul`);
-await rpPrintItems(items, opts);
-console.log(`total: ${items.length} hasil`);
-await rpPickLoop(items, { dl: opts.dl, out: opts.out });
-}
-
-/**
- * @param {string} query
- * @param {number} maxPages 0 = semua (maks 100)
- * @param {{json?:boolean}} opts
- */
-function rpSearchSlug(query) {
-const s = String(query).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-return s || null;
-}
-
-function rpSearchWords(query) {
-const s = String(query).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-.replace(/[^a-z0-9]+/g, " ").replace(/^\s+|\s+$/g, "");
-const words = s.split(/\s+/).filter(Boolean).slice(0, 8);
-return words.map((w) => `/terbaik-${w}-tubes/`);
-}
-
-async function rpSearchTagPath(query) {
-let blocked = null;
-try {
-const r = await rpFetch(`/pn?q=${encodeURIComponent(query)}`, { kind: "html", referer: rpOrigin() + "/" });
-const loc = r.headers.get("location");
-const status = r.status;
-try { await r.body?.cancel(); } catch { }
-if (status >= 300 && status < 400 && loc) {
-const target = assertRpUrl(loc);
-const m = /^\/(?:pn\/)?(terbaik-[a-z0-9-]+-tubes\/)$/.exec(target.pathname);
-if (m) return `/${m[1]}`;
-}
-} catch (e) {
-if (e instanceof ScrapeError && e.code === "E_URL") blocked = e;
-else if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-else LOG.debug(`rp search: /pn gagal (${e.message}), coba slug langsung`);
-}
-if (blocked) throw new ScrapeError(`redirect pencarian diblok (${blocked.message})`, "E_URL");
-const slug = rpSearchSlug(query);
-if (slug) return `/terbaik-${slug}-tubes/`;
-throw new ScrapeError("redirect pencarian tidak dikenal", "E_URL");
-}
-
-async function rpCollectTagCards(tagPath, startPage, maxPages, opts, tagLabel) {
-const items = [];
-const seen = new Set();
-let page = startPage, fetched = 0;
-while (!STOP && fetched < 100 && (maxPages === 0 || fetched < maxPages)) {
-const path = page === 1 ? tagPath : `${tagPath}page/${page}/`;
-let html;
-try { html = await rpGetHtml(path, rpOrigin() + tagPath); }
-catch (e) {
-if (page > 1 && e.status === 404) break;
-throw e;
-}
-const cards = parseRpCards(html);
-if (!cards.length) break;
-for (const it of cards) {
-const key = it.id || it.redirect;
-if (seen.has(key)) continue;
-seen.add(key);
-items.push(it);
-}
-fetched++;
-if (!opts.json) LOG.note(`tag ${tagLabel} page ${page}: ${cards.length} hasil`);
-if (STOP) break;
-if (maxPages !== 0 && fetched >= maxPages) break;
-if (fetched >= 100) break;
-page++;
-await paceJitter(DELAY_MS);
-}
-return { items, pages: fetched };
-}
-
-function rpTagLabel(tagPath) {
-return tagPath.replace(/^\/terbaik-/, "").replace(/-tubes\/$/, "");
-}
-
-async function cmdRpSearch(query, maxPages, opts) {
-SIGINT_MODE = "search";
-const primaryTag = await rpSearchTagPath(query);
-const primaryLabel = rpTagLabel(primaryTag);
-let items = [];
-let pages = 0;
-let tag = primaryLabel;
-try {
-const res = await rpCollectTagCards(primaryTag, 1, maxPages, opts, primaryLabel);
-items = res.items;
-pages = res.pages;
-} catch (e) {
-if (e.status === 404 || e.status === 301 || e.status === 302) {
-LOG.debug(`tag utama "${primaryLabel}" tidak ditemukan, coba kata per kata`);
-const fallbackTags = rpSearchWords(query);
-const fallbackItems = [];
-const seen = new Set();
-for (const ft of fallbackTags) {
-if (STOP) break;
-const label = rpTagLabel(ft);
-try {
-const res = await rpCollectTagCards(ft, 1, 1, opts, label);
-for (const it of res.items) {
-const key = it.id || it.redirect;
-if (seen.has(key)) continue;
-seen.add(key);
-fallbackItems.push(it);
-}
-pages += res.pages;
-} catch (fe) {
-if (fe.status === 404 || fe.status === 301 || fe.status === 302) continue;
-throw fe;
-}
-if (fallbackItems.length && !STOP) await paceJitter(DELAY_MS);
-}
-if (fallbackItems.length) {
-items = fallbackItems;
-tag = `${query} (fallback kata per kata)`;
-} else {
-throw new ScrapeError(`tag "${primaryLabel}" tidak ditemukan; kata per kata juga kosong. Coba query lain atau rp suggest`, "E_NOTFOUND");
-}
-} else {
-throw e;
-}
-}
-if (opts.json) {
-console.log(JSON.stringify({ provider: "rumahporno", kind: "search", query, tag, pages, total: items.length, items }, null, 2));
-SIGINT_MODE = "exit";
-return;
-}
-if (STOP) LOG.warn(`dihentikan — ${items.length} hasil terkumpul`);
-await rpPrintItems(items, opts);
-console.log(`total: ${items.length} hasil`);
-await rpPickLoop(items, { dl: opts.dl, out: opts.out });
-}
-
-/**
- * @param {string} query
- * @param {{json?:boolean, lang?:string}} opts
- */
-async function cmdRpSuggest(query, opts) {
-const lang = LANG_CHOICES.includes(opts.lang) ? opts.lang : "en";
-const j = await rpGetJson(`/suggestions?q=${encodeURIComponent(query)}&limit=10&langs=${encodeURIComponent(lang)}&is_regex=true`);
-const queries = Array.isArray(j.queries)
-? j.queries.filter((x) => x && typeof x.value === "string" && x.value)
-: [];
-if (opts.json) {
-console.log(JSON.stringify({
-provider: "rumahporno", kind: "suggest",
-query: typeof j.query === "string" ? j.query : query,
-languages: Array.isArray(j.languages) ? j.languages : [lang],
-limit: typeof j.limit === "number" ? j.limit : queries.length,
-total: queries.length, items: queries,
-}, null, 2));
-return;
-}
-if (!queries.length) { LOG.note("tidak ada saran"); return; }
-queries.forEach((x, i) => {
-console.log(`${i + 1}. ${x.value} (${x.locale ?? lang})${x.show_18_plus_indicator ? " [18+]" : ""}`);
-});
-}
-
-/**
- * @param {string[]} ids
- * @param {{json?:boolean, out?:string}} opts
- */
-async function cmdRpThumb(ids, opts) {
-const list = [];
-const seen = new Set();
-for (const raw of ids) {
-const id = String(raw).trim();
-rpThumbPath(id); // validasi sebelum request
-if (!seen.has(id)) { seen.add(id); list.push(id); }
-}
-const outDir = opts.out || ".";
-const items = [], errors = [];
-fs.mkdirSync(outDir, { recursive: true });
-for (let i = 0; i < list.length; i++) {
-const id = list[i];
-if (STOP) break;
-try {
-const thumbPath = rpThumbPath(id);
-const url = rpUrl(thumbPath);
-const r = await rpFetch(thumbPath, { kind: "image", referer: rpOrigin() + "/terbaru/" });
-if (r.status !== 200) {
-const status = r.status;
-try { await r.body?.cancel(); } catch { }
-throw new ScrapeError(`HTTP ${status}`, classifyHttp(status), { status });
-}
-const ct = (r.headers.get("content-type") || "").toLowerCase();
-const buf = Buffer.from(await r.arrayBuffer());
-if (!ct.startsWith("image/") || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8)
-throw new ScrapeError(`respons bukan JPEG thumbnail (content-type: ${ct || "?"})`, "E_NET");
-const dest = path.join(outDir, `rp-${id}.jpg`);
-const tmp = path.join(outDir, `.rp-${id}.jpg.tmp-${process.pid}-${Date.now()}`);
-try {
-fs.writeFileSync(tmp, buf);
-atomicRename(tmp, dest);
-} finally {
-try { fs.rmSync(tmp, { force: true }); } catch { }
-}
-const sz = jpegSize(buf);
-const item = { id, file: dest, bytes: buf.length, width: sz?.w ?? null, height: sz?.h ?? null, url };
-items.push(item);
-if (!opts.json) LOG.ok(`${dest} (${sz ? `${sz.w}x${sz.h}, ` : ""}${fmtBytes(buf.length)})`);
-} catch (e) {
-errors.push({ id, error: e.message });
-LOG.err(`${id}: ${e.message}`);
-}
-if (i < list.length - 1 && !STOP) await paceJitter(Math.max(250, DELAY_MS >> 2));
-}
-if (opts.json) {
-const out = { provider: "rumahporno", kind: "thumb", total: items.length, items };
-if (errors.length) out.errors = errors;
-console.log(JSON.stringify(out, null, 2));
-}
-if (errors.length) process.exitCode = 1;
-}
-
-// ── rp dl: unduh video dari partner (Tier 1 MP4 + Tier 2 m3u8) ────
-// Partner URLs berasal dari redirect /rpo/ rumahporno; validasi HTTPS saja.
-
-/**
- * Fetch URL partner (bukan rumahporno). Tidak lewat assertAllowedTarget
- * karena host partner tidak di-allowlist secara permanen.
- * @param {string} url
- * @param {{kind?:string, referer?:string|null, timeoutMs?:number}} [opts]
- */
-async function rpPartnerFetch(url, opts = {}) {
- const u = new URL(url);
- if (u.protocol !== "https:") throw new ScrapeError(`partner URL harus HTTPS: ${url}`, "E_URL");
- const p = getProfile();
- const hdrs = {
- "User-Agent": p.ua,
- "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
- "Accept-Language": "en-US,en;q=0.9",
- };
- if (opts.referer) hdrs["Referer"] = opts.referer;
- const timeoutMs = opts.timeoutMs ?? 30000;
- const ctl = new AbortController();
- const parent = CUR_CTL?.signal;
- const onAbort = () => ctl.abort();
- if (parent) {
- if (parent.aborted) ctl.abort();
- else parent.addEventListener("abort", onAbort, { once: true });
- }
- const timer = setTimeout(() => ctl.abort(), timeoutMs);
+const _kbDoh = new Map();
+async function kbDohResolve(host, { refresh = false } = {}) {
+ if (!refresh && _kbDoh.has(host)) return _kbDoh.get(host);
+ for (const ep of [
+ `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
+ `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`,
+ ]) {
  try {
- const r = await fetch(url, { ...opts, headers: hdrs, redirect: "follow", signal: ctl.signal });
- return r;
- } finally {
- clearTimeout(timer);
- parent?.removeEventListener("abort", onAbort);
- }
-}
-
-/**
- * Extract media URLs dari HTML partner page.
- * Return { mp4: string[], m3u8: string[] } — sudah difilter (preview/trailer di-exclude
- * kalau ada full quality, dedup, absolut).
- * @param {string} html
- * @param {string} baseUrl
- * @returns {{mp4:string[], m3u8:string[]}}
- */
-function rpExtractMedia(html, baseUrl) {
- const out = { mp4: [], m3u8: [] };
- const seen = new Set();
- const abs = (u) => {
- try { return new URL(u, baseUrl).toString(); } catch { return null; }
- };
- const isPreview = (u) => /preview|trailer|heatmap|thumb|_s\.mp4|_360p/i.test(u);
- // collect all mp4/m3u8 URLs from the HTML (allow trailing chars like / or ?query)
- const re = /["'](https?:\/\/[^"'\s]+?(?:\.mp4|\.m3u8)[^"'\s]*)["']/gi;
- const inline = [];
- let m;
- while ((m = re.exec(html)) !== null) {
- const u = abs(m[1]);
- if (u) inline.push(u);
- }
- // also catch protocol-relative
- const re2 = /["'](\/\/[^"'\s]+?(?:\.mp4|\.m3u8)[^"'\s]*)["']/gi;
- while ((m = re2.exec(html)) !== null) {
- const u = abs("https:" + m[1]);
- if (u) inline.push(u);
- }
- for (const u of inline) {
- if (seen.has(u)) continue;
- seen.add(u);
- if (/\.m3u8/.test(u)) out.m3u8.push(u);
- else out.mp4.push(u);
- }
- // filter: if there are non-preview mp4s, drop previews
- const fulls = out.mp4.filter((u) => !isPreview(u));
- if (fulls.length) out.mp4 = fulls;
- // sort by resolution preference (1080 > 720 > 480 > other)
- out.mp4.sort((a, b) => resRank(b) - resRank(a));
- // dedup again
- out.mp4 = [...new Set(out.mp4)];
- out.m3u8 = [...new Set(out.m3u8)];
- return out;
-}
-function resRank(u) {
- if (/1080/.test(u)) return 4;
- if (/720|hq/i.test(u)) return 3;
- if (/480/.test(u)) return 2;
- if (/360/.test(u)) return 1;
- return 0;
-}
-
-/**
- * Per-partner extractors untuk site yang nggak bisa di-handle regex HTML.
- */
-const rpPartnerExtractors = new Map();
-
-/**
- * Vue SPA family (HDZog, LesbiGo, dll) — API /api/json/video/ + /api/videofile.php
- * @param {string} host
- * @param {string} videoId
- * @param {string} referer
- * @returns {Promise<{mp4:string[], m3u8:string[]}|null>}
- */
-async function rpVueSpaExtract(host, videoId, referer) {
- const ua = getProfile().ua;
- const hdrs = { "User-Agent": ua, "Accept": "application/json", "Referer": referer };
- const s1 = String(1000000 * Math.floor(Number(videoId) / 1000000));
- const s2 = String(1000 * Math.floor(Number(videoId) / 1000));
- const metaUrl = `https://${host}/api/json/video/86400/${s1}/${s2}/${videoId}.json`;
- const metaRes = await rpPartnerFetch(metaUrl, { headers: hdrs, timeoutMs: 15000 });
- if (metaRes.status !== 200) { try { await metaRes.body?.cancel(); } catch {} return null; }
- const meta = await metaRes.json();
- if (!meta?.video?.video_id) return null;
- const vfUrl = `https://${host}/api/videofile.php?lifetime=86400&video_id=${videoId}`;
- const vfRes = await rpPartnerFetch(vfUrl, { headers: hdrs, timeoutMs: 15000 });
- if (vfRes.status !== 200) { try { await vfRes.body?.cancel(); } catch {} return null; }
- const vfArr = await vfRes.json();
- if (!Array.isArray(vfArr) || !vfArr.length) return null;
- const entry = vfArr.find((e) => e.is_default === 1) || vfArr[0];
- if (!entry?.video_url) return null;
- // Decode: Cyrillic homoglyphs → Latin, then base64
- let raw = entry.video_url
- .replace(/\u041c/g, "M").replace(/\u0415/g, "E")
- .replace(/\u0410/g, "A").replace(/\u0421/g, "C");
- const parts = raw.split(",");
- const decoded = [];
- for (const p of parts) {
- try { const d = Buffer.from(p.trim(), "base64").toString("utf8"); if (d) decoded.push(d); } catch {}
- }
- const fullPath = decoded[0] || "";
- const query = decoded[1] || "";
- if (!fullPath) return null;
- const url = `https://${host}${fullPath}${query ? "?" + query : ""}`;
- const out = { mp4: [], m3u8: [] };
- if (entry?.format === ".m3u8" || url.includes(".m3u8")) out.m3u8.push(url);
- else out.mp4.push(url);
- return out;
-}
-rpPartnerExtractors.set("vue-spa", rpVueSpaExtract);
-
-/**
- * Deteksi platform partner dari host.
- * @param {string} host
- * @returns {string|null}
- */
-function rpDetectPlatform(host) {
- const h = host.toLowerCase().replace(/^www\./, "");
- const vueSpaHosts = new Set(["hdzog.com", "lesbigo.com", "videohdzog.com", "vid-lg.com"]);
- if (vueSpaHosts.has(h)) return "vue-spa";
- const flowPlayerHosts = new Set([
- "jizzbunker.com", "jbtube.co", "xxxdan.com", "xdtube.co",
- "s0.cdn3x.com",
- ]);
- if (flowPlayerHosts.has(h)) return "flowplayer";
- return null;
-}
-
-/**
- * Headless browser extractor untuk FlowPlayer sites (JizzBunker, XXXDan).
- * Butuh puppeteer (optional dependency). Kalau nggak ada, throw E_DEP.
- * @param {string} host
- * @param {string} videoId
- * @param {string} referer
- * @param {string} pageUrl
- * @returns {Promise<{mp4:string[], m3u8:string[]}>}
- */
-async function rpHeadlessExtract(host, videoId, referer, pageUrl) {
- let puppeteer;
- try {
- puppeteer = (await import("puppeteer")).default;
- } catch {
- throw new ScrapeError("FlowPlayer site butuh puppeteer. Install: npm install puppeteer", "E_DEP");
- }
- const ua = getProfile().ua;
- const browser = await puppeteer.launch({
- headless: "new",
- args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
- });
- try {
- const page = await browser.newPage();
- await page.setUserAgent(ua);
- await page.setViewport({ width: 1280, height: 720 });
- await page.goto(pageUrl, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
- // Wait for video element to have a source (FlowPlayer loads async)
- const src = await page.waitForFunction(
- () => {
- const v = document.querySelector("video, .fp-engine");
- if (!v) return null;
- const s = v.currentSrc || v.querySelector("source")?.src;
- return s && !s.startsWith("blob:") ? s : null;
- },
- { timeout: 20000, polling: 500 }
- ).then((handle) => handle.jsonValue()).catch(() => null);
- if (!src) {
- // Try one more time with a different selector
- const src2 = await page.evaluate(() => {
- const v = document.querySelector("video");
- return v ? (v.currentSrc || v.src || v.querySelector("source")?.src || null) : null;
- }).catch(() => null);
- if (!src2) throw new ScrapeError("video source tidak ter-load (headless)", "E_NOTFOUND");
- }
- const out = { mp4: [], m3u8: [] };
- if (src.includes(".m3u8")) out.m3u8.push(src);
- else out.mp4.push(src);
- return out;
- } finally {
- await browser.close();
- }
-}
-rpPartnerExtractors.set("flowplayer", rpHeadlessExtract);
-
-/**
- * Render headless generik buat player JS (nuvid/proporn/drtuber class):
- * buka halaman partner, kalau ada iframe video non-ad ikut buka itu,
- * kumpulin src <video> dari semua frame + request media dari network.
- * @param {string} pageUrl halaman partner
- * @param {string} pageHtml HTML top page (buat nemu iframe)
- * @param {object|null} puppeteer module; null = skip
- * @returns {Promise<string[]>} kandidat URL media (mp4/m3u8)
- */
-async function rpHeadlessGeneric(pageUrl, pageHtml, puppeteer) {
- if (!puppeteer) return [];
- const ifr = [...pageHtml.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)]
- .map((m) => m[1])
- .filter((u) => /^https?:/.test(u) && !/adx|vast|doubleclick|googlesyndication|taboola|outbrain|popads|ads\.|amazon-ads/i.test(u))
- .slice(0, 3);
- const targets = [pageUrl, ...ifr];
- const browser = await puppeteer.launch({
- headless: "new",
- args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--ignore-certificate-errors"],
- ignoreCertificateErrors: true,
- });
- try {
- const page = await browser.newPage();
- await page.setUserAgent(getProfile().ua);
- await page.setViewport({ width: 1280, height: 720 });
- const found = new Set();
- const bad = /\/tmb\/|\/preview\/|preview=|\/thumb|sample|trailer|\/s\//i;
- page.on("request", (req) => {
- const u = req.url();
- if (/\.(m3u8|mp4)(\?|$)/i.test(u) && !bad.test(u)) found.add(u);
- });
- // JSON config (mis. player_config_json): ambil semua URL mp4 di dalamnya (lq + hq)
- page.on("response", async (res) => {
- try {
- const ct = res.headers()["content-type"] || "";
- if (!/json/i.test(ct) || res.status() !== 200) return;
- const txt = await res.text();
- if (!/\.mp4/i.test(txt) || txt.length > 200000) return;
- for (const m of txt.replace(/\\\//g, "/").matchAll(/https?:\/\/[^"\s]+\.(?:mp4|m3u8)(?:\?[^"\s]*)?/gi)) {
- const v = m[0];
- if (!bad.test(v)) found.add(v);
- }
+ const r = await fetch(ep, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(9000) });
+ const j = await r.json();
+ const a = (j.Answer || []).filter((x) => x.type === 1).map((x) => x.data);
+ if (a.length) { _kbDoh.set(host, a); return a; }
  } catch { }
- });
- for (const t of targets) {
- if (STOP) break;
- await page.goto(t, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
- // poll DOM tiap 1.5s (src bisa ganti: preview -> full)
- let polls = 12;
- while (polls-- > 0) {
- if (STOP) break;
- await new Promise((r) => setTimeout(r, 1500));
- for (const f of page.frames()) {
- let srcs = [];
+ }
+ return [];
+}
+
+/**
+ * Fetch via DoH + node:https langsung ke IP (bypass DNS sinkhole lokal).
+ * Retry dengan re-resolve + rotasi IP. Redirect di-follow manual.
+ */
+async function kbFetch(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, retries = 5, binary = false } = {}) {
+ let target = url, lastErr;
+ for (let attempt = 0; attempt < retries; attempt++) {
+ const u = new URL(target);
+ const ips = await kbDohResolve(u.hostname, { refresh: attempt > 0 });
+ if (!ips.length) { lastErr = new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET"); continue; }
+ const ip = ips[attempt % ips.length];
+ const mod = u.protocol === "http:" ? await import("node:http") : await import("node:https");
  try {
- srcs = await f.evaluate(() =>
- [...document.querySelectorAll("video, video source")]
- .map((el) => el.currentSrc || el.src)
- .filter((s) => s && !s.startsWith("blob:") && /\.(mp4|m3u8)(\?|$)/i.test(s))
- );
- } catch { continue; } // frame bisa detach (iframe di-reload)
- for (const s of srcs) if (!bad.test(s)) found.add(s);
- }
- if (found.size && polls <= 4) break;
- }
- if (found.size) break;
- }
- if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
- const qrank = (u) => (/hq/i.test(u) ? 2 : /lq|mq/i.test(u) ? 0 : 1);
- return [...found].sort((a, b) => qrank(a) - qrank(b));
- } finally {
- await browser.close().catch(() => {});
- }
-}
-
-/**
- * Extract media: platform-specific dulu, fallback regex HTML.
- * @param {string} host
- * @param {string} videoId
- * @param {string} html
- * @param {string} baseUrl
- * @param {string} referer
- * @returns {Promise<{mp4:string[], m3u8:string[]}>}
- */
-async function rpExtractMediaSmart(host, videoId, html, baseUrl, referer) {
- const platform = rpDetectPlatform(host);
- if (platform) {
- const extractor = rpPartnerExtractors.get(platform);
- if (extractor) {
- // Headless extractor needs the full page URL; others just host+videoId
- const result = platform === "flowplayer"
- ? await extractor(host, videoId, referer, baseUrl)
- : await extractor(host, videoId, referer);
- if (result && (result.mp4.length || result.m3u8.length)) return result;
- }
- }
- return rpExtractMedia(html, baseUrl);
-}
-
-/**
- * Ambil m3u8, kalau master playlist pick varian terbaik (res tertinggi),
- * lalu stream ke file lewat ffmpeg -c copy.
- * @param {string} url m3u8
- * @param {string} outBase path tanpa ekstensi
- * @param {{quiet?:boolean}} [opts]
- * @returns {Promise<string>} path final .mp4
- */
-async function rpHlsViaFfmpeg(url, outBase, opts = {}) {
- if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; m3u8 butuh ffmpeg", "E_DEP");
- // Kalau master playlist, pick varian resolusi tertinggi
- let src = url;
- try {
-  const probe = await rpPartnerFetch(url, { headers: { "User-Agent": getProfile().ua }, timeoutMs: 30000 });
-  const ct = probe.headers.get("content-type") || "";
-  let text = "";
-  if (/mpegurl|m3u8/i.test(ct) || /m3u8/i.test(url)) {
-   try { text = await probe.text(); } catch { }
-  }
-  if (text.includes("#EXT-X-STREAM-INF")) {
-   const variants = [...text.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)]
-   .map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
-   if (variants.length) {
-    variants.sort((a, b) => {
-     const bwA = Number((a.inf.match(/BANDWIDTH=(\d+)/) || [])[1] || 0);
-     const bwB = Number((b.inf.match(/BANDWIDTH=(\d+)/) || [])[1] || 0);
-     return bwB - bwA;
-    });
-    src = new URL(variants[0].uri, url).toString();
-   }
-  }
-  try { await probe.body?.cancel(); } catch { }
- } catch { }
- const outMp4 = outBase + ".mp4";
- const tmpMp4 = outMp4 + ".part";
- fs.mkdirSync(path.dirname(tmpMp4), { recursive: true });
- const { spawn } = await import("node:child_process");
- const ff = spawn("ffmpeg", ["-y", "-user_agent", getProfile().ua, "-i", src, "-c", "copy", "-f", "mp4", tmpMp4], {
-  stdio: ["ignore", "ignore", "pipe"],
+ const res = await new Promise((resolve, reject) => {
+ const req = mod.request({
+ host: ip, port: u.port || (u.protocol === "http:" ? 80 : 443), servername: u.hostname,
+ method, path: u.pathname + u.search,
+ headers: { Host: u.hostname, "User-Agent": getProfile().ua,
+ Accept: "text/html,application/json,*/*", "Accept-Language": "id-ID,id;q=0.9",
+ ...(ref ? { Referer: ref, Origin: "https://" + u.hostname } : {}), ...headers },
+ }, (r) => { const c = []; r.on("data", (d) => c.push(d)); r.on("end", () => resolve({ status: r.statusCode, headers: r.headers, buf: Buffer.concat(c) })); });
+ req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+ req.on("error", reject);
+ req.end();
  });
- let err = "";
- ff.stderr.on("data", (d) => { err += d.toString(); });
- // Watchdog: ffmpeg HLS bisa hang di stream lambat - batasi 10 menit
- const ffTimeout = setTimeout(() => { ff.kill("SIGKILL"); }, 600000);
- const stopTick = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
- const code = await new Promise((resolve, reject) => {
-  ff.on("close", (c) => resolve(c));
-  ff.on("error", reject);
- });
- clearTimeout(ffTimeout);
- clearInterval(stopTick);
- if (STOP) {
-  try { fs.rmSync(tmpMp4, { force: true }); } catch { }
-  throw new ScrapeError("dibatalkan", "E_ABORT");
+ if (res.status >= 300 && res.status < 400 && res.headers.location) { target = new URL(res.headers.location, u).toString(); continue; }
+ return { status: res.status, ok: res.status >= 200 && res.status < 300, url: u.href, headers: res.headers, body: binary ? res.buf : res.buf.toString("utf8"), ip };
+ } catch (e) { lastErr = e; }
  }
- if (code !== 0) {
-  try { fs.rmSync(tmpMp4, { force: true }); } catch { }
-  throw new ScrapeError(`ffmpeg exit ${code}: ${err.slice(-300)}`, "E_NET");
- }
- atomicRename(tmpMp4, outMp4);
- if (!opts.quiet) LOG.note(`saved: ${outMp4} (HLS)`);
- return outMp4;
+ if (lastErr instanceof ScrapeError) throw lastErr;
+ throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 
-/**
- * Validasi hasil download: tolak jebakan (GIF/HTML/m3u8-mentah/file terlalu kecil).
- * @param {string} filePath
- * @param {{minBytes?:number}} [opts]
- * @throws {ScrapeError} kalau bukan video valid
- */
-function rpValidateVideoFile(filePath, opts = {}) {
- const minBytes = opts.minBytes ?? 100_000;
+/** Ekstrak metadata dari JSON-LD VideoObject di halaman video. */
+function kbParseVideoObject(html) {
+ let vo = null;
+ const blocks = html.match(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi) || [];
+ for (const raw of blocks) {
+ const inner = raw.replace(/^<script[^>]*>/i, "").replace(/<\/script>$/i, "").trim();
+ let j; try { j = JSON.parse(inner); } catch { continue; }
+ const walk = (o) => {
+ if (vo || !o || typeof o !== "object") return;
+ if (o["@type"] === "VideoObject" || o["@type"] === "BroadcastEvent") { vo = o; return; }
+ for (const v of Object.values(o)) walk(v);
+ };
+ walk(j);
+ if (vo) break;
+ }
+ if (!vo) return null;
+ const contentUrl = vo.contentUrl || vo.contentURL || (html.match(/https?:\/\/[^"'\s\\]*?\.m3u8[?"'\s\\]/i) || [])[0];
+ return {
+ title: (vo.name || vo.headline || "").replace(/\s+/g, " ").trim(),
+ m3u8: contentUrl || null,
+ duration: vo.duration || null,
+ thumb: vo.thumbnailUrl || null,
+ uploadDate: vo.uploadDate || vo.datePublished || null,
+ genre: Array.isArray(vo.genre) ? vo.genre : (vo.genre ? [vo.genre] : []),
+ description: vo.description || null,
+ };
+}
+
+/** Parse kartu video <li class="video-card"> dari halaman listing/search/kategori. */
+function kbParseCards(html) {
+ const items = [], seen = new Set();
+ const blocks = html.match(/<li class="video-card">[\s\S]*?(?=<li class="video-card">|<\/ul>)/g) || [];
+ for (const block of blocks) {
+ const href = (block.match(/href="([^"]*)"/) || [])[1];
+ if (!href || !/\/view\/[a-z0-9-]+\/?/i.test(href)) continue;
+ const slug = href.match(/\/view\/([a-z0-9-]+)\/?/i)[1];
+ if (seen.has(slug)) continue;
+ seen.add(slug);
+ const title = decodeEntities((block.match(/title="([^"]*)"/) || [])[1] || (block.match(/aria-label="([^"]*)"/) || [])[1] || slug);
+ const thumb = (block.match(/data-src="([^"]*)"/) || [])[1] || (block.match(/src="([^"]*thumbs[^"]*)"/) || [])[1] || null;
+ items.push({ slug, title, thumb, href: `/view/${slug}/` });
+ }
+ if (!items.length) {
+ for (const m of html.matchAll(/href="([^"]*\/view\/([a-z0-9-]+)\/?)"/g)) {
+ const slug = m[2];
+ if (seen.has(slug)) continue;
+ seen.add(slug);
+ items.push({ slug, title: slug, thumb: null, href: `/view/${slug}/` });
+ }
+ }
+ return items;
+}
+
+/** Format durasi ISO 8601 (PT3M59S / PT1H2M3S) jadi mm:ss / h:mm:ss. */
+function kbFmtDur(iso) {
+ if (!iso) return "";
+ const m = String(iso).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/);
+ if (!m) return iso;
+ const h = m[1] ? parseInt(m[1], 10) : 0;
+ const min = m[2] ? parseInt(m[2], 10) : 0;
+ const s = m[3] ? Math.round(parseFloat(m[3])) : 0;
+ if (!h && !min && !s) return iso;
+ const mm = s ? `${min}:${String(s).padStart(2, "0")}` : String(min);
+ return h ? `${h}:${mm}` : mm;
+}
+
+/** Ambil metadata video (VideoObject) dari halaman /view/<slug>/. */
+async function kbVideo(slug, ref) {
+ const u = `https://${KB_HOST}/view/${slug}/`;
+ const r = await kbFetch(u, { ref: ref || `https://${KB_HOST}/` });
+ if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${slug}`, "E_NOTFOUND");
+ if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+ const vo = kbParseVideoObject(r.body);
+ if (!vo || !vo.m3u8) throw new ScrapeError("m3u8 tak ditemukan di halaman video", "E_PARSE");
+ return { slug, ...vo, pageUrl: u };
+}
+
+/** Validasi hasil unduhan memang file video, bukan jebakan (GIF/HTML/m3u8). */
+function kbValidateVideoFile(filePath, opts = {}) {
+ const minBytes = opts.minBytes ?? 64_000;
  const st = fs.statSync(filePath);
- if (st.size < minBytes) {
-  try { fs.rmSync(filePath, { force: true }); } catch { }
-  throw new ScrapeError(`file ${st.size}B (< ${minBytes}B) - bukan video valid`, "E_INVALID");
- }
+ if (st.size < minBytes) { try { fs.rmSync(filePath, { force: true }); } catch { } throw new ScrapeError(`file ${st.size}B (< ${minBytes}B) - bukan video valid`, "E_INVALID"); }
  const buf = Buffer.alloc(16);
  const fd = fs.openSync(filePath, "r");
  try { fs.readSync(fd, buf, 0, 16, 0); } finally { fs.closeSync(fd); }
  const head = buf.toString("latin1");
  if (/^GIF8/.test(head) || /^#EXTM3U/.test(head) || /<html|<!DOC/i.test(head) || /^PK/.test(head)) {
-  try { fs.rmSync(filePath, { force: true }); } catch { }
-  throw new ScrapeError("konten bukan MP4 (GIF/HTML/m3u8) - jebakan", "E_INVALID");
+ try { fs.rmSync(filePath, { force: true }); } catch { }
+ throw new ScrapeError("konten bukan MP4 (GIF/HTML/m3u8) - jebakan", "E_INVALID");
  }
  return true;
 }
 
-
-/**
- * Download satu file (mp4 atau m3u8 via ffmpeg) ke disk dengan progress.
- * @param {string} url
- * @param {string} outBase  (tanpa ekstensi; fungsi nambah .mp4 / .ts)
- * @param {{m3u8?:boolean, quiet?:boolean}} [opts]
- * @returns {Promise<string>} path final
- */
-async function rpDownloadFile(url, outBase, opts = {}) {
- const urlIsM3u8 = /m3u8/i.test(url);
- if (opts.m3u8 || urlIsM3u8) {
-  // Tier 2: HLS via ffmpeg (termasuk URL .mp4 yang ternyata m3u8)
-  return await rpHlsViaFfmpeg(url, outBase, opts);
- }
- // Tier 1: direct MP4 stream download
- const outPath = outBase + ".mp4";
- const partPath = outBase + ".mp4.part";
- const res = await rpPartnerFetch(url, {
-  headers: { "User-Agent": getProfile().ua },
-  timeoutMs: 120000,
- });
- if (res.status < 200 || res.status >= 300) {
-  try { await res.body?.cancel(); } catch { }
-  throw new ScrapeError(`HTTP ${res.status} (download)`, classifyHttp(res.status), { status: res.status });
- }
- const ct = res.headers.get("content-type") || "";
- if (/mpegurl|m3u8/i.test(ct)) {
-  // Konten sebenarnya HLS (m3u8 diserve di URL .mp4) — serahkan ke ffmpeg
-  try { await res.body?.cancel(); } catch { }
-  if (!opts.quiet) LOG.note("konten HLS, pakai ffmpeg");
-  return await rpHlsViaFfmpeg(res.url || url, outBase, opts);
- }
- const total = parseInt(res.headers.get("content-length") || "0", 10);
- fs.mkdirSync(path.dirname(partPath), { recursive: true });
- const w = fs.createWriteStream(partPath);
- let written = 0;
- let lastBar = 0;
- for await (const chunk of res.body) {
-  if (STOP) { w.close(); try { fs.unlinkSync(partPath); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
- if (written === 0 && chunk.length >= 7 && chunk.toString("latin1", 0, 8).startsWith("#EXTM3U")) {
-  w.close();
-  try { fs.unlinkSync(partPath); } catch { }
-  try { await res.body?.cancel(); } catch { }
-  if (!opts.quiet) LOG.note("body HLS terdeteksi, pakai ffmpeg");
-  return await rpHlsViaFfmpeg(res.url || url, outBase, opts);
- }
-  written += chunk.length;
-  if (!opts.quiet && Date.now() - lastBar > 500) {
-   lastBar = Date.now();
-   const pct = total ? `${Math.round((written / total) * 100)}%` : fmtBytes(written);
-   process.stdout.write(`\r ${pct}${total ? ` (${fmtBytes(written)}/${fmtBytes(total)})` : ""} `);
-  }
-  w.write(chunk);
- }
- w.end();
- await new Promise((r) => w.on("finish", r));
- process.stdout.write("\n");
- // Tolak jebakan: GIF/HTML/m3u8-mentah/file terlalu kecil
- rpValidateVideoFile(partPath, { minBytes: 64_000 });
- atomicRename(partPath, outPath);
- if (!opts.quiet) LOG.note(`saved: ${outPath} (${fmtBytes(written)})`);
- return outPath;
-}
-
-
-/**
- * Pipeline lengkap: resolve /rpo/ → fetch partner page → extract media → download.
- * @param {{id?:string, title?:string, redirect?:string}} item
- * @param {{out?:string, quiet?:boolean, res?:string}} [opts]
- * @returns {Promise<string>} path file yang diunduh
- */
-async function rpDlItem(item, opts = {}) {
- if (!item?.redirect) throw new ScrapeError("item tanpa redirect /rpo/", "E_NOTFOUND");
- // Step 1: resolve /rpo/ → partner URL
- const r = await rpFetch(item.redirect, { kind: "html", referer: rpOrigin() + "/" });
- let status = r.status, loc = r.headers.get("location");
- try { await r.body?.cancel(); } catch { }
- if (status < 300 || status >= 400) throw new ScrapeError(`HTTP ${status} (bukan redirect)`, classifyHttp(status), { status });
- if (!loc) throw new ScrapeError("redirect tanpa Location", "E_NET");
- let partnerUrl;
- try { partnerUrl = new URL(loc, rpOrigin()).toString(); } catch { partnerUrl = loc; }
- // Step 2: fetch partner page
- const ph = await rpPartnerFetch(partnerUrl, { timeoutMs: 30000 });
- let pageHtml = "";
- if (ph.status === 200 || ph.status === 404) {
- try { pageHtml = (await ph.text()).slice(0, 3_000_000); } catch { }
- } else {
- try { await ph.body?.cancel(); } catch { }
- throw new ScrapeError(`partner page HTTP ${ph.status}`, classifyHttp(ph.status), { status: ph.status });
- }
- // Step 3: extract media (platform-aware, fallback regex)
- const pHost = new URL(partnerUrl).hostname;
- const pPath = new URL(partnerUrl).pathname;
- const vidMatch = pPath.match(/\/(?:videos?|video|v|gal)\/([^\/]+)/);
- const pVideoId = vidMatch ? vidMatch[1] : "";
- const media = await rpExtractMediaSmart(pHost, pVideoId, pageHtml, partnerUrl, partnerUrl);
- // Kandidat: mp4 (udah diurut res) dulu, m3u8 jadi fallback — coba satu per satu
- let candidates = [
- ...media.mp4.map((u) => ({ url: u, m3u8: false })),
- ...media.m3u8.map((u) => ({ url: u, m3u8: true })),
- ];
- if (opts.res) {
- const want = opts.res.replace(/x\d+$/, "").replace(/\D/g, "");
- const match = candidates.filter((c) => !c.m3u8 && c.url.includes(want + "p"));
- if (match.length) candidates = [...match, ...candidates.filter((c) => !match.includes(c))];
- }
- // Anti-class-B: semua kandidat statis preview (atau nggak ada) → headless render
- const isPrev = (u) => /\/tmb\/|\/preview\/|preview=|\/thumb|mp4_lq/i.test(u);
- if (candidates.every((c) => isPrev(c.url))) {
- let pp = null;
- try { pp = (await import("puppeteer")).default; } catch { }
- if (pp) {
- if (!opts.quiet) LOG.note("kandidat preview-only → headless render");
- const h = await rpHeadlessGeneric(partnerUrl, pageHtml, pp);
- const hC = h.map((u) => ({ url: u, m3u8: /\.m3u8/i.test(u) }));
- if (hC.length) {
- candidates = [...hC, ...candidates];
- if (!opts.quiet) LOG.note(`headless: ${hC.length} kandidat dari render`);
+/** Unduh VOD m3u8: segment paralel -> ffmpeg concat -> .mp4 valid. */
+async function kbDownloadHls(m3u8Url, outBase, opts = {}) {
+ if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; m3u8 butuh ffmpeg", "E_DEP");
+ const ref = `https://${KB_HOST}/`;
+ let plUrl = m3u8Url;
+ let pl = (await kbFetch(plUrl, { ref })).body;
+ if (pl.includes("#EXT-X-STREAM-INF")) {
+ const variants = [...pl.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)].map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
+ if (variants.length) {
+ variants.sort((a, b) => (Number((b.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0) - (Number((a.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0));
+ plUrl = new URL(variants[0].uri, plUrl).toString();
+ pl = (await kbFetch(plUrl, { ref })).body;
  }
  }
- }
- if (!candidates.length) throw new ScrapeError("media tidak ditemukan di halaman partner", "E_NOTFOUND");
- // Step 4: download dengan fallback antar kandidat
- const outDir = opts.out || ".";
- const title = item.title || item.id || "rp";
- const safe = cleanFileName(title, String(item.id || "rp"));
- const outBase = path.join(outDir, `rp-${safe}`);
- let lastErr = null;
- for (const cand of candidates) {
-  try {
-   if (!opts.quiet) LOG.note(`${cand.m3u8 ? "HLS" : "MP4"}: ${cand.url.slice(0, 100)}${cand.url.length > 100 ? "…" : ""}`);
-   const out = await rpDownloadFile(cand.url, outBase, { m3u8: cand.m3u8, quiet: opts.quiet });
-   return out;
-  } catch (e) {
-   lastErr = e;
-   if (e?.code === "E_ABORT") throw e;
-   if (!opts.quiet && candidates.length > 1) LOG.warn(`kandidat gagal (${String(e.message).slice(0, 80)}), coba berikutnya`);
-  }
- }
-  throw lastErr || new ScrapeError("semua kandidat gagal", "E_NET");
-}
-
-/**
- * @param {string[]} ids
- * @param {object} opts
- */
-async function cmdRpDl(ids, opts) {
- SIGINT_MODE = "search";
- const outDir = opts.out || ".";
- let failed = 0;
- for (const id of ids) {
- if (STOP) { LOG.err("dihentikan (Ctrl+C)"); break; }
- LOG.action(`(${id.slice(0, 40)}${id.length > 40 ? "…" : ""}) — download`);
+ const segs = pl.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+ const total = segs.length;
+ if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
+ const segPaths = segs.map((s) => new URL(s, plUrl).toString());
+ const segDir = outBase + ".segs";
+ fs.mkdirSync(segDir, { recursive: true });
+ const workers = opts.workers ?? 8;
+ let idx = 0, lastPct = -25;
+ const t0 = Date.now();
+ const failed = [];
+ async function dlOne() {
+ while (!STOP) {
+ const i = idx++;
+ if (i >= total) return;
+ const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
+ let ok = false;
+ for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+ if (STOP) break;
  try {
- let redirect = null;
- let title = id;
- if (id.startsWith("/rpo/") || id.startsWith("/katalog/")) {
- redirect = id;
- const token = id.split("/").filter(Boolean).pop() || id;
- title = token.slice(0, 12);
+ const r = await kbFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
+ if (!r.ok) throw new Error("HTTP " + r.status);
+ if (!r.body || r.body.length < 1000) throw new Error("segment terlalu kecil");
+ fs.writeFileSync(name, r.body);
+ ok = true;
+ } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
  }
- const item = { id: title, title, redirect };
- if (!item.redirect) throw new ScrapeError(`"${id}" bukan /rpo/ token`, "E_ARG");
- const outPath = await rpDlItem(item, { ...opts, out: outDir });
- if (opts.json) console.log(JSON.stringify({ ok: true, id, file: outPath }));
- else LOG.note(`OK: ${outPath}`);
- } catch (e) {
- LOG.err(`${id.slice(0, 40)}…: ${e.message}`);
- failed++;
+ if (!ok) failed.push(i + 1);
+ const pct = Math.round((Math.min(idx, total) / total) * 100);
+ if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
  }
- if (id !== ids.at(-1) && !STOP) await paceJitter(Math.max(500, DELAY_MS));
  }
- if (failed) process.exitCode = 1;
+ await Promise.all(Array.from({ length: workers }, dlOne));
+ if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
+ const listFile = path.join(segDir, "list.txt");
+ fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+ const outMp4 = outBase + ".mp4";
+ const tmpMp4 = outMp4 + ".part";
+ const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+ let ferr = "";
+ ff.stderr.on("data", (d) => (ferr += d.toString()));
+ const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
+ const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+ const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+ clearTimeout(ffKill); clearInterval(ffStop);
+ if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+ if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+ kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+ fs.renameSync(tmpMp4, outMp4);
+ if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
+ const size = fs.statSync(outMp4).size;
+ if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
+ return outMp4;
 }
 
-/**
- * @param {string[]} inputs
- * @param {{json?:boolean}} opts
- */
-async function cmdRpResolve(inputs, opts) {
-const paths = inputs.map(rpResolvePath);
-const items = [], errors = [];
-for (let i = 0; i < paths.length; i++) {
-const pathname = paths[i];
-if (STOP) break;
-try {
-const r = await rpFetch(pathname, { kind: "html", referer: rpOrigin() + "/" });
-const loc = r.headers.get("location");
-const status = r.status;
-try { await r.body?.cancel(); } catch { }
-if (status < 300 || status >= 400) throw new ScrapeError(`HTTP ${status} (bukan redirect)`, classifyHttp(status), { status });
-if (!loc) throw new ScrapeError("redirect tanpa header Location", "E_NET");
-let location = loc;
-try { location = new URL(loc, rpOrigin()).toString(); } catch { }
-items.push({ input: pathname, status, location });
-if (!opts.json) {
-console.log(`${pathname} -> ${status}`);
-console.log(location);
-}
-} catch (e) {
-errors.push({ input: pathname, error: e.message });
-LOG.err(`${pathname}: ${e.message}`);
-}
-if (i < paths.length - 1 && !STOP) await paceJitter(Math.max(250, DELAY_MS >> 2));
-}
-if (opts.json) {
-const out = { provider: "rumahporno", kind: "resolve", total: items.length, items };
-if (errors.length) out.errors = errors;
-console.log(JSON.stringify(out, null, 2));
-}
-if (errors.length) process.exitCode = 1;
+function kbHelpText() {
+return `provider kingbokep.tv (bokep Indo; unduh video FULL):
+ node hotjapan-scraper.mjs kb list [page] [--pages N] [--cat <slug>]
+ node hotjapan-scraper.mjs kb search <query> [--pages N]
+ node hotjapan-scraper.mjs kb info <slug>
+ node hotjapan-scraper.mjs kb dl <slug> [...] [-o DIR] [-w N] [-k]
+
+ - kb list: video terbaru; --cat <slug> filter kategori (default beranda)
+ - kb search: cari via ?keyword= (server-side), --pages N (0=semua, maks 100)
+ - kb info: metadata VideoObject (judul, durasi, m3u8, thumb, tanggal)
+ - kb dl: unduh video full (m3u8 VOD -> segment paralel -> ffmpeg -> .mp4)
+ - semua request lewat DoH (site bokep Indo di-sinkhole DNS lokal); butuh ffmpeg
+ - -J/--json untuk output mesin; -k/--keep-ts simpan segment; -o DIR out
+ - lihat LEGAL.md sebelum menggunakan`;
 }
 
-/**
- * Dispatcher `rp <subcommand>`.
- * @param {string[]} pos
- * @param {Record<string, string|boolean>} flags
- * @param {{json?:boolean, out?:string, lang?:string}} opts
- */
-async function cmdRp(pos, flags, opts) {
-const sub = String(pos[0] ?? "").toLowerCase();
-const rest = pos.slice(1);
-const rpOpts = { ...opts, thumbs: !flags["no-thumbs"], dl: !!flags.dl };
-switch (sub) {
-case "list": {
-if (rest.length > 1) throw new ArgError("rp list hanya menerima satu nomor halaman");
-const startPage = rest.length ? validateRpPage(rest[0]) : 1;
-const maxPages = flags.pages === undefined ? 1 : flags.pages;
-await cmdRpList(startPage, maxPages, rpOpts);
-break;
+async function cmdKbList(startPage, maxPages, opts) {
+ const base = `https://${KB_HOST}`;
+ const cat = opts.cat;
+ const pageUrl = (p) => {
+ if (!cat) return p <= 1 ? `${base}/` : `${base}/page/${p}/`;
+ return p <= 1 ? `${base}/category/${cat}/` : `${base}/category/${cat}/page/${p}/`;
+ };
+ const raw = [];
+ let pages = 0;
+ for (let p = startPage; ; p++) {
+ const drawn = p - startPage + 1;
+ if (maxPages > 0 && drawn > maxPages) break;
+ if (maxPages === 0 && drawn > 100) break; // batas aman
+ const r = await kbFetch(pageUrl(p), { ref: base });
+ if (r.status === 404) break;
+ if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+ const cards = kbParseCards(r.body);
+ if (!cards.length) break;
+ for (const c of cards) raw.push(c);
+ pages++;
+ const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+ if (cards.length < 24 || atCap) break; // halaman terakhir lebih pendek / cap
+ await new Promise((x) => setTimeout(x, DELAY_MS));
+ }
+ const seen = new Set();
+ const items = [];
+ for (const it of raw) {
+ if (seen.has(it.slug)) continue;
+ seen.add(it.slug);
+ items.push({ ...it, url: `https://${KB_HOST}/view/${it.slug}/` });
+ }
+ if (opts.json) {
+ console.log(JSON.stringify({ provider: "kingbokep", kind: "list", cat: cat || null, pages, total: items.length, items }, null, 2));
+ return;
+ }
+ if (!items.length) { console.log("(tidak ada video)"); return; }
+ for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb || ""}`);
 }
-case "search": {
-if (!rest.length) throw new ArgError("rp search butuh query");
-const query = validateQuery(rest.join(" ").trim());
-const maxPages = flags.pages === undefined ? 1 : flags.pages;
-await cmdRpSearch(query, maxPages, rpOpts);
-break;
+
+async function cmdKbSearch(query, maxPages, opts) {
+ const base = `https://${KB_HOST}`;
+ const pageUrl = (p) => p <= 1
+ ? `${base}/search/?keyword=${encodeURIComponent(query)}`
+ : `${base}/search/?keyword=${encodeURIComponent(query)}&page=${p}`;
+ const raw = [];
+ const seen = new Set();
+ let pages = 0;
+ for (let p = 1; ; p++) {
+ const drawn = p;
+ if (maxPages > 0 && drawn > maxPages) break;
+ if (maxPages === 0 && drawn > 100) break;
+ const r = await kbFetch(pageUrl(p), { ref: base });
+ if (r.status === 404) break;
+ if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+ const cards = kbParseCards(r.body);
+ let fresh = 0;
+ for (const c of cards) { if (!seen.has(c.slug)) { seen.add(c.slug); raw.push(c); fresh++; } }
+ pages = p;
+ if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+ const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+ if (cards.length < 24 || atCap || fresh === 0) break;
+ await new Promise((x) => setTimeout(x, DELAY_MS));
+ }
+ const items = raw.map((it) => ({ ...it, url: `https://${KB_HOST}/view/${it.slug}/` }));
+ if (opts.json) {
+ console.log(JSON.stringify({ provider: "kingbokep", kind: "search", query, pages, total: items.length, items }, null, 2));
+ return;
+ }
+ if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+ for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb || ""}`);
 }
-case "suggest": {
-if (!rest.length) throw new ArgError("rp suggest butuh query");
-await cmdRpSuggest(validateQuery(rest.join(" ").trim()), opts);
-break;
+
+async function cmdKbInfo(slug, opts) {
+ const v = await kbVideo(validateSlug(slug), `https://${KB_HOST}/`);
+ const out = {
+ provider: "kingbokep", kind: "info", slug: v.slug, title: v.title,
+ m3u8: v.m3u8, duration: v.duration, durationFmt: kbFmtDur(v.duration),
+ thumb: v.thumb, uploadDate: v.uploadDate, genre: v.genre, description: v.description, pageUrl: v.pageUrl,
+ };
+ if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+ console.log(`judul  : ${out.title || "-"}`);
+ console.log(`slug   : ${out.slug}`);
+ console.log(`durasi : ${out.durationFmt || out.duration || "?"}`);
+ console.log(`m3u8   : ${out.m3u8}`);
+ console.log(`thumb  : ${out.thumb || "-"}`);
+ console.log(`upload : ${out.uploadDate || "-"}`);
+ console.log(`genre  : ${out.genre.join(", ") || "-"}`);
+ console.log(`url    : ${out.pageUrl}`);
 }
-case "thumb": {
-if (!rest.length) throw new ArgError("rp thumb butuh minimal satu video id");
-await cmdRpThumb(rest, opts);
-break;
+
+async function cmdKbDl(slugs, opts) {
+ const outDir = opts.out || ".";
+ fs.mkdirSync(outDir, { recursive: true });
+ const workers = opts.workers ?? 8;
+ for (const slug of slugs) {
+ const v = await kbVideo(slug, `https://${KB_HOST}/`);
+ const safe = cleanFileName(v.title || slug, slug);
+ const outBase = path.join(outDir, `kb-${safe}`);
+ LOG.action(`unduh ${v.title || slug} (${kbFmtDur(v.duration) || "?"})`);
+ const out = await kbDownloadHls(v.m3u8, outBase, { workers, quiet: opts.quiet, keepTs: opts.keepTs });
+ LOG.ok(`simpan: ${out}`);
+ }
 }
-case "resolve": {
-if (!rest.length) throw new ArgError("rp resolve butuh token / path / URL");
-await cmdRpResolve(rest, opts);
-break;
-}
-case "dl": {
-if (!rest.length) throw new ArgError("rp dl butuh /rpo/ token (contoh: /rpo/ABC123...)");
-const rpDlOpts = { ...opts, out: flags.out || ".", res: flags.res || undefined, quiet: !!flags.quiet };
-await cmdRpDl(rest, rpDlOpts);
-break;
-}
-default: {
-console.log(rpHelpText());
-process.exitCode = 2;
-}
-}
+
+/** Dispatcher `kb <subcommand>`. */
+async function cmdKb(pos, flags, opts) {
+ const sub = pos[0];
+ const rest = pos.slice(1);
+ const kbOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, out: opts.out || ".", workers: opts.workers ?? 8 };
+ if (!sub) { console.log(kbHelpText()); process.exitCode = 2; return; }
+ switch (sub) {
+ case "list": {
+ let startPage = 1;
+ const num = rest.find((x) => /^\d+$/.test(x));
+ if (num) {
+ startPage = parseInt(num, 10);
+ if (startPage < 1) throw new ArgError("halaman minimal 1");
+ }
+ await cmdKbList(startPage, flags.pages ?? 0, kbOpts);
+ break;
+ }
+ case "search": {
+ if (!rest.length) throw new ArgError("kb search butuh query");
+ await cmdKbSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, kbOpts);
+ break;
+ }
+ case "info": {
+ if (!rest.length) throw new ArgError("kb info butuh slug");
+ await cmdKbInfo(rest[0], kbOpts);
+ break;
+ }
+ case "dl": {
+ if (!rest.length) throw new ArgError("kb dl butuh slug");
+ const dlOpts = { ...kbOpts, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!flags["keep-ts"] };
+ await cmdKbDl(rest.map(validateSlug), dlOpts);
+ break;
+ }
+ default: {
+ console.log(kbHelpText());
+ process.exitCode = 2;
+ }
+ }
 }
 
 function ask(rl, question) {
@@ -3247,6 +2351,7 @@ name: { short: "n", type: "string" },
 workers: { short: "w", type: "int", min: 1, max: 128 },
 "max-workers": { short: "W", type: "int", min: 1, max: 128 },
 pages: { short: "p", type: "int", min: 0, max: 100 },
+cat: { short: "c", type: "string" },
 delay: { short: "d", type: "int", min: 0, max: 60000 },
 from: { short: "f", type: "string" },
 "no-thumbs": { short: "T", type: "bool" },
@@ -3380,7 +2485,7 @@ return s;
 
 async function detectDeps() {
 const ff = findExe("ffmpeg");
-let puppeteer = "tidak ada (rp dl FlowPlayer butuh)";
+let puppeteer = "tidak ada (opsional; tak dibutuhkan provider kingbokep)";
 try { await import("puppeteer"); puppeteer = "ada"; } catch { }
 return {
 node: { version: process.version, ok: parseFloat(process.versions.node) >= 18 },
@@ -3773,61 +2878,39 @@ TEST_NET = true;
 try { assertCdnUrl("http://127.0.0.1:9/x"); check(true, "urlguard loopback test mode"); } catch { check(false, "urlguard loopback test mode"); }
 TEST_NET = false;
 
-// ── provider rumahporno: parser, mapping, validasi, allowlist ──
+// ── provider kingbokep.tv: parser, durasi, validasi ──
 {
-check(validateRpPage("1") === 1 && validateRpPage("1000") === 1000, "rp: validasi halaman");
-let bad = null; try { validateRpPage("0"); } catch (e) { bad = e; }
-check(bad instanceof ArgError, "rp: halaman 0 ditolak");
+ const voFixture = `<html><head><script type="application/ld+json">` +
+ `{"@context":"https://schema.org","@type":"VideoObject","name":"Video Hani Bondol",` +
+ `"contentUrl":"https://stream.kingbokep.video/hani-bondol/playlist.m3u8","duration":"PT3M59S",` +
+ `"thumbnailUrl":"https://assets.kingbokep.video/thumbs/hani-bondol.webp","uploadDate":"2024-01-15","genre":["bokep","indo"]}` +
+ `</script></head><body></body></html>`;
+ const vo = kbParseVideoObject(voFixture);
+ check(vo && vo.title === "Video Hani Bondol" && vo.m3u8 === "https://stream.kingbokep.video/hani-bondol/playlist.m3u8",
+ "kb: parseVideoObject field (title/m3u8)");
+ check(vo.duration === "PT3M59S" && vo.thumb === "https://assets.kingbokep.video/thumbs/hani-bondol.webp" && vo.genre.length === 2,
+ "kb: parseVideoObject durasi/thumb/genre");
+ check(kbFmtDur("PT3M59S") === "3:59" && kbFmtDur("PT1H2M3S") === "1:2:03" && kbFmtDur("PT45S") === "0:45" && kbFmtDur("PT90M") === "90",
+ "kb: fmtDur ISO 8601 -> mm:ss / h:mm:ss");
 }
 {
-check(rpThumbPath("53958373") === "/t/053/958/373.jpg" && rpThumbPath("36639113") === "/t/036/639/113.jpg",
-"rp: mapping thumbnail 8 digit (pad 9 digit -> 3-3-3)");
-check(rpThumbPath("123") === "/t/000/000/123.jpg", "rp: mapping thumbnail id pendek");
-let bad = null; try { rpThumbPath("../x"); } catch (e) { bad = e; }
-check(bad instanceof ArgError, "rp: id thumbnail invalid ditolak");
-check(rpSearchSlug("Istri Tetangga") === "istri-tetangga" && rpSearchSlug("  a__b  ") === "a-b" && rpSearchSlug("!!!") === null,
-"rp: slug pencarian dari query");
-check(rpSearchWords("Ibu Teman").join(",") === "/terbaik-ibu-tubes/,/terbaik-teman-tubes/",
-"rp: fallback kata per kata dari query");
-check(rpSearchWords("a__b__c!").length === 3, "rp: fallback kata per kata normalisasi");
+ const cardFixture = `<ul>` +
+ `<li class="video-card"><a class="group" href="/view/hani-bondol/" title="Video Hani &amp; Bondol"><div class="videos-card-wrapper"><img data-src="https://assets.kingbokep.video/thumbs/hani-bondol.webp"></div></a></li>` +
+ `<li class="video-card"><a class="group" href="/view/stephanie-mulus/" title="Stephanie Mulus"><div><img data-src="https://assets.kingbokep.video/thumbs/stephanie-mulus.webp"></div></a></li>` +
+ `<li class="video-card"><a class="group" href="/view/hani-bondol/" title="dup"><div><img data-src="x"></div></a></li>` +
+ `</ul>`;
+ const cards = kbParseCards(cardFixture);
+ check(cards.length === 2, "kb: parseCards dedup by slug");
+ const a = cards[0] || {};
+ check(a.slug === "hani-bondol" && a.title === "Video Hani & Bondol" && a.thumb === "https://assets.kingbokep.video/thumbs/hani-bondol.webp" && a.href === "/view/hani-bondol/",
+ "kb: parseCards field + entity decode + thumb");
+ const b = cards[1] || {};
+ check(b.slug === "stephanie-mulus" && b.href === "/view/stephanie-mulus/", "kb: parseCards item kedua");
 }
 {
-const fixture = `<li class="tmb__item"><a class="th" href="https://rumahporno.com/rpo/TOKEN_abc-1" target="_blank">` +
-`<figure class="tmb__item-img"><img alt="" src="https://rumahporno.com/t/053/958/373.jpg" data-cl-name="FapHouse" data-original-video-id="53958373"><span class="rd">32:51</span></figure>` +
-`<p class="tmb__item-text">Judul &amp; Satu</p><div class="tmb__item-descr">x</div></a>` +
-`<div class="tags"><a href="https://rumahporno.com/terbaik-tag-a-tubes/" class="tag_sm">Tag A</a> ` +
-`<a href="https://rumahporno.com/terbaik-tag-b-tubes/" class="tag_sm">Tag B</a></div></li>` +
-`<li class="tmb__item "><a href="https://rumahporno.com/terbaik-alexa-tomas-tubes/"><figure class="tmb__item-img th-img">` +
-`<img alt="" src="https://rumahporno.com/t/003/383/803.jpg" data-model-phrase-id="1549609"></figure>` +
-`<h4 class="tmb__item-title"><span>Model</span></h4></a></li>` +
-`<li class="tmb__item"><a class="th" href="/rpo/TOKEN_xyz-2"><figure class="tmb__item-img">` +
-`<img alt="" data-original-video-id="36639113"></figure><p class="tmb__item-text">Judul Dua</p></a></li>`;
-const cards = parseRpCards(fixture);
-check(cards.length === 2, "rp: parseCards ambil kartu /rpo/ saja (model card diabaikan)");
-const a = cards[0] || {};
-check(a.id === "53958373" && a.title === "Judul & Satu" && a.dur === "32:51" && a.project === "FapHouse"
-&& a.redirect === "/rpo/TOKEN_abc-1" && a.thumb === "https://rumahporno.com/t/053/958/373.jpg"
-&& a.tags.length === 2 && a.tags[0].slug === "tag-a" && a.tags[1].name === "Tag B", "rp: parseCards field + entity + tags");
-const b = cards[1] || {};
-check(b.id === "36639113" && b.redirect === "/rpo/TOKEN_xyz-2" && b.dur === null && b.project === null
-&& typeof b.thumb === "string" && b.thumb.endsWith("/t/036/639/113.jpg"), "rp: parseCards fallback thumbnail + field opsional");
-}
-{
-check(rpResolvePath("TOKEN_abc-1") === "/rpo/TOKEN_abc-1", "rp: resolve token -> /rpo/");
-check(rpResolvePath(`https://${RP_HOST}/rpo/TOKEN_abc-1?x=1`) === "/rpo/TOKEN_abc-1", "rp: resolve URL origin sendiri");
-check(rpResolvePath("/katalog/example.com") === "/katalog/example.com/", "rp: resolve path katalog");
-for (const s of ["../x", "/ai/", "https://evil.example/rpo/x", "/katalog/../x", "/rpo/a b"]) {
-let bad = null; try { rpResolvePath(s); } catch (e) { bad = e; }
-check(bad instanceof ArgError, `rp: resolve tolak ${s}`);
-}
-}
-{
-try { assertAllowedTarget(rpUrl("/terbaru/")); check(true, "rp: allowlist host lolos"); } catch { check(false, "rp: allowlist host lolos"); }
-let blocked = false; try { assertAllowedTarget(`https://${RP_HOST}.evil.example/terbaru/`); } catch { blocked = true; }
-check(blocked, "rp: subdomain palsu diblok");
-let bad = null; try { rpUrl("//evil.example/x"); } catch (e) { bad = e; }
-check(bad instanceof ScrapeError && bad.code === "E_URL", "rp: rpUrl tolak path protocol-relative");
-check(rpHeaders("json")["Accept"].includes("application/json") && rpHeaders("image")["Sec-Fetch-Dest"] === "image", "rp: header per jenis request");
+ check(validateSlug("Hani-Bondol-123") === "hani-bondol-123", "kb: slug dinormalisasi lower-case");
+ let bad = null; try { validateSlug("../evil"); } catch (e) { bad = e; }
+ check(bad instanceof ArgError, "kb: slug invalid ditolak");
 }
 
 {
@@ -3907,8 +2990,8 @@ commands:
  thumb <slug>      debug render thumbnail
  deps              deteksi dependensi opsional
  selftest          unit + net test (mock server, offline)
- rp <sub>          provider rumahporno (metadata + thumbnail, tanpa unduh):
-                   list [page] · search <q> · suggest <q> · thumb <id> · resolve <x>
+ kb <sub> provider kingbokep.tv (bokep Indo; unduh video FULL):
+ list [page] · search <q> · info <slug> · dl <slug> [-o DIR] [-w N]
 
 flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
@@ -3922,7 +3005,8 @@ flags download (search/dl):
  -F --fast        24/64 worker       -R --resume    lanjut dari cache
  -k --keep-ts      simpan .ts juga    -d --delay MS  jeda antar request
  -T --no-thumbs skip thumbnail -f --from F daftar slug (dl)
- -p --pages N     batas halaman (search; rp default 1, 0=semua)
+ -p --pages N batas halaman (search; kb default 1, 0=semua)
+ -c --cat <slug> kategori (kb list; --cat filter halaman listing)
 
 flags anti-block:
  --proxy URL[,URL] daftar proxy (http/https/socks5), rotasi otomatis
@@ -3934,13 +3018,12 @@ konfigurasi (env):
  HOTJAPAN_MIRRORS daftar host mirror (koma-dipisah)
  HOTJAPAN_CDN_HOSTS daftar host CDN yang diizinkan (koma-dipisah)
  HOTJAPAN_REFERER header Referer default
- HOTJAPAN_RP_HOST host provider rumahporno (default rumahporno.com)
 
 catatan:
  - nama file default: "<judul> - <tanggal>.mp4"
  - Ctrl+C saat unduh: cache tersimpan; lanjutkan dengan --resume
  - Node >= 18; ffmpeg opsional (mux .mp4); chafa opsional (thumbnail non-kitty)
- - perintah rp cuma metadata/thumbnail/redirect; rumahporno bukan host video
+ - kb unduh video FULL via m3u8 VOD (butuh ffmpeg; semua request lewat DoH)
  - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
@@ -4054,8 +3137,8 @@ case "selftest": {
 await selftest();
 break;
 }
-case "rp": {
-await cmdRp(pos, flags, dlOpts);
+case "kb": {
+await cmdKb(pos, flags, dlOpts);
 break;
 }
 default: {

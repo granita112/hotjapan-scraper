@@ -28,48 +28,33 @@ Flag lengkap di `--help`. Yang sering kepake:
 - `--json` — output mesin
 - `--dry-run` — cuma rencana, nggak unduh
 
-## Provider rumahporno
+## Provider kingbokep.tv
 
-Selain hotjapan, ada provider metadata `rumahporno` lewat subcommand `rp`.
-Situs itu bukan host video — tapi `rp dl` bisa unduh video dari domain partner
-via redirect `/rpo/`.
+Selain hotjapan, ada provider bokep Indo `kingbokep.tv` lewat subcommand `kb`.
+Ini site Indo yang besar dalam satu situs (bukan jaringan partner) dan
+**bisa unduh video full** via `m3u8` VOD. Semua request lewat DoH
+(Cloudflare/DNS-Google) + `node:https` langsung ke IP, karena site bokep Indo
+kena DNS-sinkhole lokal (`internetpositif.ioh.co.id`).
 
 ```sh
-node hotjapan-scraper.mjs rp list [page] # listing /terbaru/
-node hotjapan-scraper.mjs rp search "kata" # halaman tag hasil /pn?q=
-node hotjapan-scraper.mjs rp suggest "kata" # autocomplete /suggestions
-node hotjapan-scraper.mjs rp thumb <video-id> # simpan rp-<id>.jpg
-node hotjapan-scraper.mjs rp resolve <token|path> # lihat header Location
-node hotjapan-scraper.mjs rp dl <token|path> # unduh video partner
+node hotjapan-scraper.mjs kb list [page] [--pages N] [--cat <slug>]
+node hotjapan-scraper.mjs kb search "kata" [--pages N]
+node hotjapan-scraper.mjs kb info <slug>
+node hotjapan-scraper.mjs kb dl <slug> [...] [-o DIR] [-w N]
 ```
 
-- `rp list`/`rp search` default 1 halaman; `--pages N` (0 = semua, maks 100).
-- `rp search` pakai tag kanonik `/terbaik-<slug>-tubes/`; kalau tag utuh
-  nggak ada, fallback ke kata per kata (page 1 masing-masing).
-- Mode teks nampilin preview thumbnail (kitty/chafa) + jeda per item, mirip
-  `search` missav. Skip gambar pakai `-T`, atur jeda pakai `-d/--delay`.
-- Di TTY muncul prompt pilih nomor seperti missav (kosong = keluar); nomor
-  terpilih di-resolve ke link partner `/rpo/` tanpa di-follow.
-- `--dl` di `rp list`/`rp search` aktifkan mode download: nomor terpilih
-  diunduh dari partner (MP4 langsung atau m3u8 via ffmpeg).
-- `rp dl <token>` unduh langsung tanpa picker; token = path `/rpo/...`.
-- `--json` ngasih field `redirect` (`/rpo/...`) per item, tanpa render thumbnail.
-- `rp resolve` nggak pernah ngikutin redirect ke domain partner; cuma
-  nampilin status + `Location`.
-- `rp thumb` naruh file di `--out` (default `.`).
-- `rp dl` simpan di `--out` (default `.`), nama file `rp-<token_prefix>.mp4`.
-- Tier 1: MP4 direct (regex extract dari HTML partner).
-- Tier 2: m3u8/HLS via ffmpeg (butuh ffmpeg terpasang).
-- Tier 3: partner JS-SPA (JizzBunker, XXXDan, dll) via headless
- (butuh `puppeteer`).
-- Tier 3b: kalau kandidat statis cuma preview (URL `tmb`/`preview`/`thumb`),
- otomatis headless render halaman + iframe-nya buat nemu video full
- (butuh `puppeteer`; kalau nggak ada, tetap unduh preview).
-- Anti-jebakan: kalau URL `.mp4` ternyata ngembaliin M3U8 (HLS), otomatis
-  disnel + di-rute ke ffmpeg. File hasil download divalidasi (tolak GIF/HTML/
-  m3u8-mentah/file < 64KB). Kalau kandidat gagal, fallback ke kandidat
-  berikutnya.
-
+- `kb list` ambil video terbaru dari beranda; `--cat <slug>` filter kategori
+  (mis. `indonesia`); `--pages N` (0 = semua, maks 100).
+- `kb search` pakai pencarian site `?keyword=` (server-side; hasil bisa >0).
+- `kb info <slug>` nampilin metadata VideoObject: judul, durasi, m3u8, thumb,
+  tanggal upload.
+- `kb dl <slug>` unduh video full: ambil m3u8 (VOD) dari halaman video,
+  segment `.ts` diunduh paralel, lalu di-mux ke `.mp4` via `ffmpeg -f concat`.
+- `-J/--json` output mesin (list/search/info); default human-readable.
+- `-o/--out DIR` tempat simpan (default `.`); `-w/--workers N` concurrency
+  segment (default 8); `-k/--keep-ts` simpan segment `.ts` juga.
+- Validasi hasil: tolak file < 64KB / GIF / HTML / m3u8-mentah (jebakan).
+- Butuh `ffmpeg` terpasang buat `kb dl`.
 ## Anti-block
 
 - `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)
@@ -85,7 +70,6 @@ mirror dipersist, jadi yang sehat & cepet didulumin terus.
 HOTJAPAN_MIRRORS="a.com,b.com"   # daftar mirror
 HOTJAPAN_CDN_HOSTS="cdn.com"     # host CDN
 HOTJAPAN_REFERER="https://x/"   # header Referer
-HOTJAPAN_RP_HOST="rumahporno.com" # host provider rp
 ```
 
 Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
@@ -95,7 +79,7 @@ Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
 - `ffmpeg` — buat mux mp4. Kalau nggak ada, outputnya .ts mentah.
 - `undici` — cuma kalau pake `--proxy`.
 - `chafa` — thumbnail di terminal non-kitty.
-- `puppeteer` — optional, cuma buat `rp dl` di partner FlowPlayer (JizzBunker, XXXDan). Kalau nggak ada, partner lain tetap jalan via regex/API.
+- `puppeteer` — tak lagi dibutuhkan (provider kingbokep unduh via m3u8 + ffmpeg, tanpa headless).
 
 Cek: `node hotjapan-scraper.mjs deps`.
 
