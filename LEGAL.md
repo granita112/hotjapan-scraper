@@ -1,7 +1,7 @@
 # Legal
 
-Ini alat buat unduh stream HLS dan ambil metadata katalog. Alat-nya netral —
-dia nggak tau lo mau unduh apa.
+Ini alat buat unduh stream HLS. Alat-nya netral — dia nggak tau lo mau
+unduh apa.
 
 ## Tanggung jawab lo, bukan tanggung jawab pengembang
 

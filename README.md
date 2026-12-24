@@ -55,6 +55,7 @@ node hotjapan-scraper.mjs kb dl <slug> [...] [-o DIR] [-w N]
   segment (default 8); `-k/--keep-ts` simpan segment `.ts` juga.
 - Validasi hasil: tolak file < 64KB / GIF / HTML / m3u8-mentah (jebakan).
 - Butuh `ffmpeg` terpasang buat `kb dl`.
+
 ## Anti-block
 
 - `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)
@@ -79,7 +80,6 @@ Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
 - `ffmpeg` — buat mux mp4. Kalau nggak ada, outputnya .ts mentah.
 - `undici` — cuma kalau pake `--proxy`.
 - `chafa` — thumbnail di terminal non-kitty.
-- `puppeteer` — tak lagi dibutuhkan (provider kingbokep unduh via m3u8 + ffmpeg, tanpa headless).
 
 Cek: `node hotjapan-scraper.mjs deps`.
 
