@@ -1,106 +1,68 @@
 # hotjapan-scraper
 
-Generic HLS (HTTP Live Streaming) video scraper & downloader untuk Node.js,
-single-file, tanpa dependency wajib (Node ≥ 18).
+Scraper HLS single-file pake Node.js. Unduh video dari playlist `.m3u8`,
+pilih resolusinya, terus di-mux ke mp4 via ffmpeg. Nggak pake dependency
+wajib — asalnya Node >= 18.
 
-## Fitur
-
-- **Unduh HLS multi-variant** — pilih resolusi, unduh segmen dengan
-  concurrency adaptif, mux ke `.mp4` via ffmpeg (streaming, tanpa temp besar).
-- **Resume & cache segmen** — `Ctrl+C` aman; part cache + manifest disimpan,
-  lanjutkan dengan `--resume`.
-- **Anti-block** — rotasi fingerprint HTTP, backoff eksponensial + jitter,
-  hormati `Retry-After`, deteksi challenge/Cloudflare, dan warm-up pola akses.
-- **Proxy pool** — `--proxy` mendukung http/https/socks5, rotasi round-robin
-  dengan health tracking & backoff per proxy.
-- **Per-mirror intelligence** — skor keberhasilan/kecepatan dipersist antar
-  run; mirror sehat & cepat didahulukan.
-- **Content validation** — validasi origin, deteksi challenge page, dan
-  proteksi SSRF terhadap playlist yang disuntik.
-- **Kustomisasi via env** — daftar mirror, host CDN, dan Referer dapat
-  dikonfigurasi tanpa ubah kode.
-- **Output fleksibel** — mode `--json` untuk integrasi mesin, `--dry-run`
-  untuk perencanaan tanpa unduh, progress bar real-time.
-
-## Install
-
-Tidak ada `npm install`. Asalkan Node.js ≥ 18 terpasang, langsung jalan:
+Jalan langsung:
 
 ```sh
 node hotjapan-scraper.mjs --help
 ```
 
-Opsi:
-
-- **ffmpeg** (disarankan) — untuk mux `.ts` → `.mp4`. Tanpa ffmpeg, output
-  berupa `.ts` mentah.
-- **undici** (opsional) — hanya diperlukan bila memakai `--proxy`.
-- **chafa** (opsional) — render thumbnail di terminal non-kitty.
-
-Periksa dependensi:
+## Cara pake
 
 ```sh
-node hotjapan-scraper.mjs deps
+node hotjapan-scraper.mjs info <slug>        # detail video
+node hotjapan-scraper.mjs search "kata"       # cari, terus pilih
+node hotjapan-scraper.mjs dl <slug>           # unduh
+node hotjapan-scraper.mjs dl <slug> --resume  # lanjut yang putus
 ```
 
-## Penggunaan
+Flag lengkap di `--help`. Yang sering kepake:
+
+- `--res 1280x720` — pilih variant
+- `--out DIR` / `--name X` — tentuin tempat & nama file
+- `--workers N` — concurrency download
+- `--keep-ts` — simpan .ts-nya juga
+- `--json` — output mesin
+- `--dry-run` — cuma rencana, nggak unduh
+
+## Anti-block
+
+- `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)
+- `--stealth high` — warm-up + delay panjang biar nggak keliatan bot
+- `--warmup` — akses asset ringan dulu sebelum playlist
+
+Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
+mirror dipersist, jadi yang sehat & cepet didulumin terus.
+
+## Env (buat ganti target)
 
 ```sh
-# Info video (judul, tanggal, playlist)
-node hotjapan-scraper.mjs info <slug>
-
-# Cari video (interaktif: pilih & unduh)
-node hotjapan-scraper.mjs search "<query>"
-
-# Unduh langsung
-node hotjapan-scraper.mjs dl <slug> [--res 1280x720] [--out DIR] [--name X]
-
-# Unduh batch dari file
-node hotjapan-scraper.mjs dl --from list.txt
-
-# Lanjut unduhan terputus
-node hotjapan-scraper.mjs dl <slug> --resume
-
-# Stealth & proxy
-node hotjapan-scraper.mjs dl <slug> --stealth high --proxy http://127.0.0.1:8080
+HOTJAPAN_MIRRORS="a.com,b.com"   # daftar mirror
+HOTJAPAN_CDN_HOSTS="cdn.com"     # host CDN
+HOTJAPAN_REFERER="https://x/"   # header Referer
 ```
 
-Jalankan `--help` untuk daftar lengkap flag.
+Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
 
-## Konfigurasi (environment variable)
+## Dependensi
 
-| Var | Fungsi | Default |
-|-----|--------|---------|
-| `HOTJAPAN_MIRRORS` | Daftar host mirror, koma-dipisah | bawaan |
-| `HOTJAPAN_CDN_HOSTS` | Daftar host CDN yang diizinkan | bawaan |
-| `HOTJAPAN_REFERER` | Header `Referer` default | bawaan |
+- `ffmpeg` — buat mux mp4. Kalau nggak ada, outputnya .ts mentah.
+- `undici` — cuma kalau pake `--proxy`.
+- `chafa` — thumbnail di terminal non-kitty.
 
-Untuk menarget situs lain selain bawaan, set ketiga var ini sesuai host
-situs Anda.
+Cek: `node hotjapan-scraper.mjs deps`.
 
-## Self-test
+## Test
 
 ```sh
 node hotjapan-scraper.mjs selftest
 ```
 
-Meliputi unit test + tes jaringan dengan mock HTTP server (offline, tanpa
-mengakses internet).
+Offline, pake mock server.
 
-## Struktur
+---
 
-Single file, terstruktur dengan class & JSDoc:
-
-- `ArgParser` — parser CLI dengan short/long flag & validasi ketat.
-- `ProxyPool` — rotasi + health tracking proxy.
-- `CookieJar` — manajemen cookie per-domain dengan atribut `Secure`.
-- `RetryPolicy` / `RetryQueue` — backoff eksponensial & antrean retry.
-- `AdaptiveLimiter` — concurrency adaptif berdasarkan keberhasilan.
-- `SegmentCache` — cache part + manifest untuk resume.
-- `FfmpegMuxer` — streaming mux `.ts` → `.mp4`.
-- `Progress` — progress bar TTY / JSON lines.
-- `selftest()` — tes komprehensif offline.
-
-## Legalitas
-
-**Baca [LEGAL.md](LEGAL.md) sebelum menggunakan.**
+Baca [LEGAL.md](LEGAL.md) dulu sebelum pake.
