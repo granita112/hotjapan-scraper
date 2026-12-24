@@ -25,8 +25,29 @@ Flag lengkap di `--help`. Yang sering kepake:
 - `--out DIR` / `--name X` — tentuin tempat & nama file
 - `--workers N` — concurrency download
 - `--keep-ts` — simpan .ts-nya juga
+- `--no-thumbs` / `-T` — matiin thumbnail inline di terminal
 - `--json` — output mesin
 - `--dry-run` — cuma rencana, nggak unduh
+
+## UX interaktif (v2.7.0)
+
+Di terminal (TTY), semua provider (`kb`, `xh`, `js`, `bi`, plus `missav`)
+nampilin **thumbnail inline** di `list`, `search`, dan `info`. Thumbnail
+dirender pakai kitty graphics kalau didukung, fallback ke `chafa`. Matiin
+dengan `-T` / `--no-thumbs`.
+
+`list` / `search` juga langsung masuk **picker interaktif** setelah scan
+selesai — atau setelah scan dihentikan dengan Ctrl+C (hasil yang sudah
+terkumpul tetap bisa dipilih). Alur picker:
+
+- Pilih nomor: single (`1`) atau batch (`1,3,5` / `1-5`), kosong = keluar.
+- Pilih kualitas sebelum batch download:
+  - `bi` & `xh`: menu dinamis dari master m3u8 (mis. 480x854/720x1280,
+    144p–1080p); default 720p.
+  - `kb` & `js`: opsi default (kualitas asli video).
+- Ctrl+C saat download menghentikan batch dan **kembali ke picker**.
+- Output non-TTY (pipe/redirect) dan `-J/--json` tetap kompatibel:
+  TSV/JSON tanpa thumbnail/gambar.
 
 ## Provider kingbokep.tv
 
@@ -75,9 +96,10 @@ node hotjapan-scraper.mjs xh dl <id|slug|url> [-o DIR] [--res WxH]
 - `xh info` nampilin judul, durasi, master m3u8; target bisa id polos
 (`xh...`), slug penuh, atau URL - id polos di-redirect 301 ke slug penuh.
 - `xh dl` unduh video full: pilih variant m3u8 (default 720p; `--res 1920x1080`
-untuk 1080p), ffmpeg mengambil segmennya langsung -> `.mp4`.
+  untuk 1080p), ffmpeg mengambil segmennya langsung -> `.mp4`. Di mode
+  interaktif, varian kualitas yang tersedia ditampilkan sebelum unduh.
 - Endpoint `/movies/<id>/download/` dikunci Cloudflare, tapi CDN m3u8-nya
-(`video-nss.xhcdn.com`) terbuka - itulah yang dipake.
+  (`video*.xhcdn.com`) terbuka - itulah yang dipake.
 - Validasi hasil sama kayak `kb`; butuh `ffmpeg` terpasang.
 
 ## Provider jsubindo.xyz
@@ -128,8 +150,9 @@ node hotjapan-scraper.mjs bi dl <slug|url> [...] [-o DIR] [-w N] [--res WxH] [-k
   slug polos (`...-224320`) atau URL lengkap.
 - `bi dl` unduh video full: halaman video -> iframe `vidara.to/e/<kode>` ->
   `POST /api/stream` -> master m3u8 -> pilih variant (`--res WxH`, default
-  720p) -> segmen `.woff` (isinya MPEG-TS) diunduh paralel -> `ffmpeg -f
-  concat` -> `.mp4` valid.
+  720p; di mode interaktif daftar varian ditampilkan sebelum unduh) ->
+  segmen `.woff` (isinya MPEG-TS) diunduh paralel -> `ffmpeg -f concat` ->
+  `.mp4` valid.
 - `-w N` concurrency segmen (default 8); `-k/--keep-ts` simpan segmen;
   `-o/--out DIR` tempat simpan; `-J/--json` output mesin.
 - Embed yang pakai host selain `vidara.to` (mis. `ystream.id`) ditolak
