@@ -1,106 +1,112 @@
 # hotjapan-scraper
 
-Generic HLS (HTTP Live Streaming) video scraper & downloader untuk Node.js,
-single-file, tanpa dependency wajib (Node ≥ 18).
+Scraper HLS single-file pake Node.js. Unduh video dari playlist `.m3u8`,
+pilih resolusinya, terus di-mux ke mp4 via ffmpeg. Nggak pake dependency
+wajib — asalnya Node >= 18.
 
-## Fitur
-
-- **Unduh HLS multi-variant** — pilih resolusi, unduh segmen dengan
-  concurrency adaptif, mux ke `.mp4` via ffmpeg (streaming, tanpa temp besar).
-- **Resume & cache segmen** — `Ctrl+C` aman; part cache + manifest disimpan,
-  lanjutkan dengan `--resume`.
-- **Anti-block** — rotasi fingerprint HTTP, backoff eksponensial + jitter,
-  hormati `Retry-After`, deteksi challenge/Cloudflare, dan warm-up pola akses.
-- **Proxy pool** — `--proxy` mendukung http/https/socks5, rotasi round-robin
-  dengan health tracking & backoff per proxy.
-- **Per-mirror intelligence** — skor keberhasilan/kecepatan dipersist antar
-  run; mirror sehat & cepat didahulukan.
-- **Content validation** — validasi origin, deteksi challenge page, dan
-  proteksi SSRF terhadap playlist yang disuntik.
-- **Kustomisasi via env** — daftar mirror, host CDN, dan Referer dapat
-  dikonfigurasi tanpa ubah kode.
-- **Output fleksibel** — mode `--json` untuk integrasi mesin, `--dry-run`
-  untuk perencanaan tanpa unduh, progress bar real-time.
-
-## Install
-
-Tidak ada `npm install`. Asalkan Node.js ≥ 18 terpasang, langsung jalan:
+Jalan langsung:
 
 ```sh
 node hotjapan-scraper.mjs --help
 ```
 
-Opsi:
-
-- **ffmpeg** (disarankan) — untuk mux `.ts` → `.mp4`. Tanpa ffmpeg, output
-  berupa `.ts` mentah.
-- **undici** (opsional) — hanya diperlukan bila memakai `--proxy`.
-- **chafa** (opsional) — render thumbnail di terminal non-kitty.
-
-Periksa dependensi:
+## Cara pake
 
 ```sh
-node hotjapan-scraper.mjs deps
+node hotjapan-scraper.mjs info <slug>        # detail video
+node hotjapan-scraper.mjs search "kata"       # cari, terus pilih
+node hotjapan-scraper.mjs dl <slug>           # unduh
+node hotjapan-scraper.mjs dl <slug> --resume  # lanjut yang putus
 ```
 
-## Penggunaan
+Flag lengkap di `--help`. Yang sering kepake:
+
+- `--res 1280x720` — pilih variant
+- `--out DIR` / `--name X` — tentuin tempat & nama file
+- `--workers N` — concurrency download
+- `--keep-ts` — simpan .ts-nya juga
+- `--json` — output mesin
+- `--dry-run` — cuma rencana, nggak unduh
+
+## Provider rumahporno
+
+Selain hotjapan, ada provider metadata `rumahporno` lewat subcommand `rp`.
+Situs itu bukan host video — tapi `rp dl` bisa unduh video dari domain partner
+via redirect `/rpo/`.
 
 ```sh
-# Info video (judul, tanggal, playlist)
-node hotjapan-scraper.mjs info <slug>
-
-# Cari video (interaktif: pilih & unduh)
-node hotjapan-scraper.mjs search "<query>"
-
-# Unduh langsung
-node hotjapan-scraper.mjs dl <slug> [--res 1280x720] [--out DIR] [--name X]
-
-# Unduh batch dari file
-node hotjapan-scraper.mjs dl --from list.txt
-
-# Lanjut unduhan terputus
-node hotjapan-scraper.mjs dl <slug> --resume
-
-# Stealth & proxy
-node hotjapan-scraper.mjs dl <slug> --stealth high --proxy http://127.0.0.1:8080
+node hotjapan-scraper.mjs rp list [page] # listing /terbaru/
+node hotjapan-scraper.mjs rp search "kata" # halaman tag hasil /pn?q=
+node hotjapan-scraper.mjs rp suggest "kata" # autocomplete /suggestions
+node hotjapan-scraper.mjs rp thumb <video-id> # simpan rp-<id>.jpg
+node hotjapan-scraper.mjs rp resolve <token|path> # lihat header Location
+node hotjapan-scraper.mjs rp dl <token|path> # unduh video partner
 ```
 
-Jalankan `--help` untuk daftar lengkap flag.
+- `rp list`/`rp search` default 1 halaman; `--pages N` (0 = semua, maks 100).
+- `rp search` pakai tag kanonik `/terbaik-<slug>-tubes/`; kalau tag utuh
+  nggak ada, fallback ke kata per kata (page 1 masing-masing).
+- Mode teks nampilin preview thumbnail (kitty/chafa) + jeda per item, mirip
+  `search` missav. Skip gambar pakai `-T`, atur jeda pakai `-d/--delay`.
+- Di TTY muncul prompt pilih nomor seperti missav (kosong = keluar); nomor
+  terpilih di-resolve ke link partner `/rpo/` tanpa di-follow.
+- `--dl` di `rp list`/`rp search` aktifkan mode download: nomor terpilih
+  diunduh dari partner (MP4 langsung atau m3u8 via ffmpeg).
+- `rp dl <token>` unduh langsung tanpa picker; token = path `/rpo/...`.
+- `--json` ngasih field `redirect` (`/rpo/...`) per item, tanpa render thumbnail.
+- `rp resolve` nggak pernah ngikutin redirect ke domain partner; cuma
+  nampilin status + `Location`.
+- `rp thumb` naruh file di `--out` (default `.`).
+- `rp dl` simpan di `--out` (default `.`), nama file `rp-<token_prefix>.mp4`.
+- Tier 1: MP4 direct (regex extract dari HTML partner).
+- Tier 2: m3u8/HLS via ffmpeg (butuh ffmpeg terpasang).
+- Tier 3: partner JS-SPA (JizzBunker, XXXDan, dll) via headless
+ (butuh `puppeteer`).
+- Tier 3b: kalau kandidat statis cuma preview (URL `tmb`/`preview`/`thumb`),
+ otomatis headless render halaman + iframe-nya buat nemu video full
+ (butuh `puppeteer`; kalau nggak ada, tetap unduh preview).
+- Anti-jebakan: kalau URL `.mp4` ternyata ngembaliin M3U8 (HLS), otomatis
+  disnel + di-rute ke ffmpeg. File hasil download divalidasi (tolak GIF/HTML/
+  m3u8-mentah/file < 64KB). Kalau kandidat gagal, fallback ke kandidat
+  berikutnya.
 
-## Konfigurasi (environment variable)
+## Anti-block
 
-| Var | Fungsi | Default |
-|-----|--------|---------|
-| `HOTJAPAN_MIRRORS` | Daftar host mirror, koma-dipisah | bawaan |
-| `HOTJAPAN_CDN_HOSTS` | Daftar host CDN yang diizinkan | bawaan |
-| `HOTJAPAN_REFERER` | Header `Referer` default | bawaan |
+- `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)
+- `--stealth high` — warm-up + delay panjang biar nggak keliatan bot
+- `--warmup` — akses asset ringan dulu sebelum playlist
 
-Untuk menarget situs lain selain bawaan, set ketiga var ini sesuai host
-situs Anda.
+Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
+mirror dipersist, jadi yang sehat & cepet didulumin terus.
 
-## Self-test
+## Env (buat ganti target)
+
+```sh
+HOTJAPAN_MIRRORS="a.com,b.com"   # daftar mirror
+HOTJAPAN_CDN_HOSTS="cdn.com"     # host CDN
+HOTJAPAN_REFERER="https://x/"   # header Referer
+HOTJAPAN_RP_HOST="rumahporno.com" # host provider rp
+```
+
+Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
+
+## Dependensi
+
+- `ffmpeg` — buat mux mp4. Kalau nggak ada, outputnya .ts mentah.
+- `undici` — cuma kalau pake `--proxy`.
+- `chafa` — thumbnail di terminal non-kitty.
+- `puppeteer` — optional, cuma buat `rp dl` di partner FlowPlayer (JizzBunker, XXXDan). Kalau nggak ada, partner lain tetap jalan via regex/API.
+
+Cek: `node hotjapan-scraper.mjs deps`.
+
+## Test
 
 ```sh
 node hotjapan-scraper.mjs selftest
 ```
 
-Meliputi unit test + tes jaringan dengan mock HTTP server (offline, tanpa
-mengakses internet).
+Offline, pake mock server.
 
-## Struktur
+---
 
-Single file, terstruktur dengan class & JSDoc:
-
-- `ArgParser` — parser CLI dengan short/long flag & validasi ketat.
-- `ProxyPool` — rotasi + health tracking proxy.
-- `CookieJar` — manajemen cookie per-domain dengan atribut `Secure`.
-- `RetryPolicy` / `RetryQueue` — backoff eksponensial & antrean retry.
-- `AdaptiveLimiter` — concurrency adaptif berdasarkan keberhasilan.
-- `SegmentCache` — cache part + manifest untuk resume.
-- `FfmpegMuxer` — streaming mux `.ts` → `.mp4`.
-- `Progress` — progress bar TTY / JSON lines.
-- `selftest()` — tes komprehensif offline.
-
-## Legalitas
-
-**Baca [LEGAL.md](LEGAL.md) sebelum menggunakan.**
+Baca [LEGAL.md](LEGAL.md) dulu sebelum pake.
