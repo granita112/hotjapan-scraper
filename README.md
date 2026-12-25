@@ -241,7 +241,7 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
 
 ## Mode multi-provider `mp` (v2.10.0+)
 
-Satu command buat ngejalanin semua 6 provider sekaligus, atau ngetik
+Satu command buat ngejalanin semua 7 provider sekaligus, atau ngetik
 manual target yang di-detect provider-nya otomatis:
 
 ```sh
@@ -262,11 +262,11 @@ JSON `{provider: "multi", results: [...]}` pake `-J`, dan daftar bernomor
 pemiliknya).
 - `info`/`dl` ngetes target manual: deteksi provider dari **host URL**
 (`redtube.com`→rt, `xvideos.com`→xv, `xhamster.com`→xh, `jsubindo.xyz`→js,
-`bokepi.tv`/`vidara.to`→bi, host mirror→kb) lalu heuristik bentuk
-(`xhABC…`→xh, angka→rt, kode alfanumerik→xv/js/bi/kb, slug→kb/bi/js/xh).
+`bokepi.tv`/`vidara.to`→bi, host mirror/missav→ms) lalu heuristik bentuk
+(`xhABC…`→xh, angka→rt, kode alfanumerik→xv/js/bi/kb, slug→ms/kb/bi/js/xh).
 Yang ambigu dicoba berurutan; `E_NOTFOUND`/`E_PARSE`/`E_NET`/`E_HTTP`
 = fall-through ke kandidat berikutnya, `E_BLOCKED`/`E_DEP` = stop.
-- `-P/--providers kb,rt` batasi subset provider; tanpa nilai = semua 6.
+- `-P/--providers kb,rt` batasi subset provider; tanpa nilai = semua 7.
 - Flag download (`-o`, `-r`, `-w`, `-k`, dst) berlaku seperti di
 provider biasa; tiap provider tetap pake anti-block & DoH fallback-nya.
 

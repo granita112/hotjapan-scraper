@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.6";
+const VERSION = "2.10.7";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -1687,7 +1687,7 @@ async function renderImageBuffer(img, tag = "img") {
 if (!img) return;
 if (KITTY === null) KITTY = kittyGraphics() || await kittyProbe();
 if (KITTY) {
-const png = jpegToPng(img, tag);
+const png = await jpegToPng(img, tag);
 if (png) {
 emitKitty(png);
 process.stdout.write("\n");
@@ -1708,19 +1708,13 @@ try { fs.unlinkSync(tmp); } catch { }
  * (c=colw,d=gridH); chafa = capture + reflow baris (CR di buang, anchor ulang
  * kiri-turun per baris). Kalau chafa output-nya protokol kitty (terminal
  * supports), tulis apa adanya (float). Return tinggi baris terpakai. */
-async function placeGridImage(img, tag, width, height) {
-if (!img) return 0;
+async function placeGridImage(png, img, tag, width, height) {
 if (KITTY === null) KITTY = kittyGraphics() || await kittyProbe();
-const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
-if (KITTY) {
-const png = jpegToPng(img, safeTag);
-if (png) {
-emitKitty(png, true, width, height);
-return height;
-}
-}
+if (KITTY && png) { emitKitty(png, true, width, height); return height; }
+if (!img) return 0; // png hilang & img mentah pun tak ada = tak bisa render
 const chafa = chafaExe();
 if (!chafa) return 0;
+const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
 const tmp = path.join(RUN_TMP, `thumb-${safeTag}.jpg`);
 fs.writeFileSync(tmp, img);
 const out = await new Promise((res) => {
@@ -1933,23 +1927,40 @@ STOP = false;
 }
 }
 
-function jpegToPng(jpg, tag) {
+let CONV_SEQ = 0;
+/** JPEG->PNG via ffmpeg (async, bisa dipanggil paralel). Reuse cache
+ * hasFfmpeg(); nama temp unik per-panggilan (aman paralel); width>0 =
+ * downscale ke lebar px (tinggi auto, aspect dijaga) -> payload kitty
+ * jauh lebih kecil. null kalau ffmpeg tak ada / gagal. */
+async function jpegToPng(jpg, tag, width = 0) {
+if (!hasFfmpeg()) return null;
 const exe = findExe("ffmpeg");
-if (!exe || spawnSync(exe, ["-version"]).status !== 0) return null;
-const safeTag = tag.replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
-const tmp = path.join(RUN_TMP, `conv-${safeTag}.jpg`), out = path.join(RUN_TMP, `conv-${safeTag}.png`);
+const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 24) || "img";
+const id = ++CONV_SEQ;
+const tmp = path.join(RUN_TMP, `conv-${id}-${safeTag}.jpg`), out = path.join(RUN_TMP, `conv-${id}-${safeTag}.png`);
 fs.writeFileSync(tmp, jpg);
-const r = spawnSync(exe, ["-y", "-loglevel", "error", "-i", tmp, out]);
+const args = ["-y", "-loglevel", "error", "-i", tmp];
+if (width > 0) args.push("-vf", `scale=${width}:-1`);
+args.push(out);
+const ok = await new Promise((res) => {
+const c = spawn(exe, args, { stdio: "ignore" });
+c.on("close", (code) => res(code === 0));
+c.on("error", () => res(false));
+});
 try { fs.unlinkSync(tmp); } catch { }
-if (r.status !== 0) return null;
-const png = fs.readFileSync(out);
+if (!ok) { try { fs.unlinkSync(out); } catch { } return null; }
+let png = null;
+try { png = fs.readFileSync(out); } catch { }
 try { fs.unlinkSync(out); } catch { }
 return png;
 }
 
 function emitKitty(png, quiet = true, width = 48, height = null) {
 const b64 = png.toString("base64"), CH = 4096, n = Math.ceil(b64.length / CH);
-const dims = `c=${width}${height ? `,d=${height}` : ""}`;
+// c=lebar (kolom), r=tinggi (baris) — key kitty yang valid (d= itu salah).
+// Keduanya ada = letterbox tanpa distorsi. C=1: cursor diam di tempat
+// (penempatan grid yang ngatur posisi, bukan kitty).
+const dims = `c=${width}${height ? `,r=${height},C=1` : ""}`;
 for (let i = 0; i < n; i++) {
 const m = i === n - 1 ? 0 : 1;
 const head = i === 0 ? `a=T,f=100,${dims},m=${m}${quiet ? ",q=2" : ""}` : `m=${m}${quiet ? ",q=2" : ""}`;
@@ -1964,13 +1975,14 @@ const sz = jpegSize(img);
 LOG.note(`image ${sz?.w}x${sz?.h}, ${img.length} bytes`);
 if (!process.stdout.isTTY) { LOG.err("stdout bukan tty — jalankan langsung di terminal"); process.exit(1); }
 LOG.note(`TERM=${process.env.TERM} TERM_PROGRAM=${process.env.TERM_PROGRAM ?? ""} KITTY_WINDOW_ID=${process.env.KITTY_WINDOW_ID ?? ""}`);
+const dbgPng = await jpegToPng(img, "debug");
 const resp = await new Promise((resolve) => {
 let buf = "";
 const onD = (d) => { buf += d.toString(); };
 try { process.stdin.setRawMode(true); } catch { }
 process.stdin.resume();
 process.stdin.on("data", onD);
-emitKitty(jpegToPng(img, "debug") ?? img, false);
+emitKitty(dbgPng ?? img, false);
 setTimeout(() => {
 process.stdin.removeListener("data", onD);
 process.stdin.pause();
@@ -5133,19 +5145,67 @@ async function cmdXv(pos, flags, opts) {
 }
 
 // ── mode multi-provider (mp) ────────────────────────────────────────
-// Orkestrasi semua provider (kb/xh/js/bi/rt/xv) dalam satu command:
+// Orkestrasi semua provider (ms/kb/xh/js/bi/rt/xv) dalam satu command:
 // search/list "langsung semua provider" (sekuen, capture JSON per
 // provider, hasil digabung + label), dan info/dl via auto-detect
 // target -> provider (host URL atau heuristik bentuk; E_NOTFOUND =
 // fall-through ke kandidat berikutnya). Provider jalan SEKUENSIAL —
 // state global (STOP/CUR_CTL/JAR) singleton, nggak bisa paralel.
 
-const MP_ALL = ["kb", "xh", "js", "bi", "rt", "xv"];
+// ── adapter missav (native) untuk registry mp ───────────────────────
+// Native missav (findMirror/CARD_RE/searchCollect) item-nya {slug,dur,
+// title} tanpa thumb; grid mp butuh it.thumb. Ambil satu halaman (new /
+// search), kumpulkan item + thumb surrit, output JSON blob (mode mp).
+async function msCollectPage(kind, arg, page, opts = {}) {
+const lang = String(opts.lang || "en").toLowerCase();
+const q = encodeURIComponent(arg || "");
+const p = kind === "search" ? `search/${q}?page=${page}` : `new?page=${page}`;
+const html = await findMirror(p, lang, null);
+if (!html) return [];
+const items = [];
+const seen = new Set();
+for (const [, slug, durBlock, title] of html.matchAll(CARD_RE(lang))) {
+const base = slug.replace(/-uncensored-leak$/, "");
+if (seen.has(base)) continue;
+seen.add(base);
+const dur = />\s*(\d{1,2}:[\d:]{2,})\s*</.exec(durBlock)?.[1] ?? "--:--:--";
+items.push({ slug, dur, title: decodeEntities(title.trim()), thumb: `https://d.surrit.com/${slug}/cover-t.jpg` });
+}
+return items;
+}
+
+/** Normalisasi target missav -> slug bare (svmgm-057). Terima slug,
+ * path, atau URL halaman video (segmen path terakhir = slug). */
+function msValidateTarget(t) {
+const s = String(t).trim();
+if (SLUG_RE.test(s)) return s.toLowerCase();
+let p = s;
+if (/^https?:\/\//i.test(p)) { try { p = new URL(p).pathname; } catch { } }
+const segs = p.split("/").filter(Boolean);
+const last = segs.length ? segs[segs.length - 1] : "";
+if (SLUG_RE.test(last)) return last.toLowerCase();
+throw new ArgError(`target missav harus slug (mis. svmgm-057) atau URL halaman video: "${s}"`);
+}
+
+/** Output satu halaman missav jadi blob JSON (mode mp) / TSV (non-json). */
+async function msProviderItems(kind, arg, page, opts) {
+let items = [];
+try { items = await msCollectPage(kind, arg, page, opts); } catch { }
+if (opts.json) {
+console.log(JSON.stringify({ provider: "missav", kind, ...(kind === "search" ? { query: arg } : {}), total: items.length, items }, null, 2));
+return;
+}
+if (!items.length) { console.log("(tidak ada video)"); return; }
+for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb}`);
+}
+
+const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv"];
 
 /** Registry multi-provider: fungsi native provider + validator bentuk
  * (lempar ArgError kalau target bukan format provider itu).
  * itemRef = target download dari sebuah item list/search. */
 const MP_PROVIDERS = {
+ms: { label: "missav", itemRef: (i) => i.slug || "", validate: msValidateTarget, info: (t, o) => cmdInfo(msValidateTarget(t), o.lang || "en", o.thumbs !== false), dl: (ts, o) => cmdDl(ts.map(msValidateTarget), o), search: (q, p, o, sp) => msProviderItems("search", q, sp, o), list: (sp, p, o) => msProviderItems("list", null, sp, o) },
 kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts.map(validateSlug), o), search: (q, p, o, sp) => cmdKbSearch(q, p, o, sp), list: (s, p, o) => cmdKbList(s, p, o) },
 xh: { label: "xhamster", itemRef: (i) => i.id || i.slug || "", validate: xhValidateTarget, info: cmdXhInfo, dl: cmdXhDl, search: cmdXhSearch, list: cmdXhList },
 js: { label: "jsubindo", itemRef: (i) => i.code || i.slug || "", validate: jsValidateTarget, info: cmdJsInfo, dl: cmdJsDl, search: cmdJsSearch, list: cmdJsList },
@@ -5174,11 +5234,11 @@ if (s.includes("xvideos.com")) return ["xv"];
 if (s.includes("xhamster.com")) return ["xh"];
 if (s.includes("jsubindo.xyz")) return ["js"];
 if (s.includes("bokepi.tv") || s.includes("vidara.to")) return ["bi"];
-if (MIRRORS.some((m) => s.includes(m))) return ["kb"];
+if (MIRRORS.some((m) => s.includes(m))) return ["ms"]; // missav/JAV = provider native
 if (/^xh[a-z0-9]{4,}$/.test(s) || /-xh[a-z0-9]+$/.test(s)) return ["xh"];
 if (/^\d{4,}$/.test(s)) return ["rt", "js"];
 if (/^[a-z0-9]{6,32}$/.test(s)) return ["xv", "js", "bi", "kb"];
-if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["kb", "bi", "js", "xh"];
+if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["ms", "kb", "bi", "js", "xh"]; // slug missav dulu
 return MP_ALL.slice();
 }
 
@@ -5252,26 +5312,32 @@ async function mpRenderGrid(flat, dlOpts, cols, colw) {
 const gridH = Math.max(3, Math.round((colw * 9) / 16)); // kotak gambar ~16:9
 const doThumbs = dlOpts.thumbs !== false;
 for (let g = 0; g < flat.length; g += cols) {
+if (STOP) break; // Ctrl+C: berhenti render sisa baris
 const group = flat.slice(g, g + cols);
 const line = group.map((e, i) =>
 `${String(g + i + 1).padStart(3)} [${e.key}] ${e.it.title || e.ref || ""}`.slice(0, colw).padEnd(colw)).join("");
 console.log(line);
 if (!doThumbs) continue;
-const imgs = [];
-for (const e of group) {
-if (STOP) { imgs.push(null); continue; }
+// Paralel: fetch + convert (downscale) semua sel baris ini serentak
+// (jaringan = bottleneck utama); baru tulis ke terminal serial karena
+// cursor satu sumber daya.
+const cells = await Promise.all(group.map(async (e) => {
+if (STOP) return null;
 let img = null;
 try { img = await fetchThumbUrl(e.it.thumb, null); } catch { img = null; }
-imgs.push(img);
-}
-if (!imgs.some(Boolean)) continue;
+if (!img) return null;
+const png = await jpegToPng(img, e.ref, colw * 20);
+return { ref: e.ref, png, img };
+}));
+if (!cells.some(Boolean)) continue;
 let maxH = 0;
-for (let j = 0; j < imgs.length; j++) {
+for (let j = 0; j < cells.length; j++) {
 if (STOP) break;
-if (!imgs[j]) continue;
+const c = cells[j];
+if (!c) continue;
 process.stdout.write("\x1b7"); // anchor = kiri-atas baris gambar
 if (j) process.stdout.write(`\x1b[${j * colw}C`);
-const h = await placeGridImage(imgs[j], flat[g + j].ref, colw, gridH);
+const h = await placeGridImage(c.png, c.img, c.ref, colw, gridH);
 process.stdout.write("\x1b8"); // balik ke anchor (cursor gak nyasar)
 maxH = Math.max(maxH, h);
 }
@@ -5307,12 +5373,12 @@ const cols = Math.max(1, Number(dlOpts.gridCols) || 5);
 const colw = Math.floor((process.stdout.columns || 80) / cols);
 if (cols > 1 && colw >= 12) { await mpRenderGrid(flat, dlOpts, cols, colw); }
 else {
+let offset = 0;
 for (const { P, rec } of perProvider) {
 LOG.note(`── ${P.label} (${rec.items.length}) ──`);
-let n = 0;
 for (const it of rec.items) {
-n++;
-const idx = flat.length - rec.items.length + n; // nomor global row-major
+offset++;
+const idx = offset; // nomor global row-major (sama dgn grid/picker)
 console.log(`${String(idx).padStart(3)} [${rec.provider}] ${P.itemRef(it)} ${it.title || it.slug || it.id || it.code || ""}`);
 if (!STOP) await renderThumbUrl(it.thumb, P.itemRef(it), dlOpts); // skip sisa thumbnail setelah Ctrl+C
 }
@@ -5444,7 +5510,7 @@ throw e;
 }
 
 function mpHelpText() {
-return `mode multiprovider (6 provider: kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos):
+return `mode multiprovider (7 provider: ms missav · kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos):
 node hotjapan-scraper.mjs mp search <query> [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp list [page] [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp info <target|url>
@@ -6418,11 +6484,11 @@ check(mpDetectProvider("https://www.xvideos.com/video.hetmvdm0d28/x").join(",") 
 check(mpDetectProvider("https://xhamster.com/videos/foo-xhABC12").join(",") === "xh", "mp URL xhamster -> xh");
 check(mpDetectProvider("https://jsubindo.xyz/embed/abc123").join(",") === "js", "mp URL jsubindo -> js");
 check(mpDetectProvider("https://www.bokepi.tv/slug-apa/").join(",") === "bi", "mp URL bokepi -> bi");
-check(mpDetectProvider("https://missav.live/view/HSS-123/").join(",") === "kb", "mp URL mirror -> kb");
+check(mpDetectProvider("https://missav.live/view/HSS-123/").join(",") === "ms", "mp URL mirror -> ms");
 check(mpDetectProvider("xhABC12").join(",") === "xh", "mp id xh -> xh");
 check(mpDetectProvider("302582651")[0] === "rt", "mp angka -> rt dulu");
 check(mpDetectProvider("hetmvdm0d28")[0] === "xv", "mp 11-char -> xv dulu");
-check(mpDetectProvider("HSS-123")[0] === "kb", "mp slug -> kb dulu");
+check(mpDetectProvider("HSS-123")[0] === "ms", "mp slug -> ms dulu");
 check(mpParseProviders("").join(",") === MP_ALL.join(","), "mp --providers kosong = semua");
 check(mpParseProviders("rt, xv").join(",") === "rt,xv", "mp --providers filter + dedup");
 let bad = false;
@@ -6434,10 +6500,11 @@ const cap = await withCappedLog(async () => { console.log(JSON.stringify({ total
 check(cap.parsed && cap.parsed.items.length === 2, "withCappedLog capture JSON pretty");
 const cap2 = await withCappedLog(async () => { console.log("(tidak ada hasil)"); });
 check(cap2.parsed === null, "withCappedLog non-JSON -> null");
+check(MP_PROVIDERS.ms.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef ms = slug");
 check(MP_PROVIDERS.kb.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef kb = slug");
 check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp itemRef js = code");
 check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
-check(Object.keys(MP_PROVIDERS).length === 6, "mp registry 6 provider");
+check(Object.keys(MP_PROVIDERS).length === 7, "mp registry 7 provider");
 }
 
 await selftestNet(check);
@@ -6477,7 +6544,9 @@ commands:
  list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
  xv <sub> provider xvideos.com (barat; unduh video FULL):
  list [page] · search <q> · info <kode|path|url> · dl <kode|path|url> [--res WxH]
- mp <sub> multi-provider (6 sekaligus: kb,xh,js,bi,rt,xv):
+ ms (missav) provider native: command info/search/dl/thumb di atas; di mode
+mp ikut sebagai provider "ms" (list via /en/new, search via /en/search)
+mp <sub> multi-provider (7 sekaligus: ms,kb,xh,js,bi,rt,xv):
  search <q> / list [page] gabung semua provider [--providers P];
  info <t|url> / dl <t|url> auto-detect provider; tanpa sub = menu (TTY)
 
@@ -6485,7 +6554,7 @@ flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
  -q --quiet       minimal output     -v --verbose   detail
  -J --json        output mesin       -D --dry-run   rencanakan saja
- -P --providers P subset provider mode mp (default semua 6)
+ -P --providers P subset provider mode mp (default semua 7)
 
 flags download (search/dl):
  -l --lang en     bahasa mirror      -o --out DIR   direktori output
