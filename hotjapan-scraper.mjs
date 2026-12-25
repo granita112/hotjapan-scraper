@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.8";
+const VERSION = "2.10.9";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -5266,6 +5266,7 @@ async function mpRunAll(mode, arg, pages, keys, dlOpts) {
 const PAUSE = 2000;
 const basePage = mode === "list" ? Math.max(1, Number(arg) || 1) : 1;
 const rounds = pages === 0 ? 100 : Math.max(1, pages);
+const cap = Number(dlOpts.perProvider) || 0; // --per N: max video/provider (0 = tak terbatas)
 const results = keys.map((key) => ({ provider: key, label: MP_PROVIDERS[key].label, ok: true, total: 0, items: [], error: null }));
 const seen = keys.map(() => new Set());
 const alive = keys.map(() => true);
@@ -5284,6 +5285,7 @@ try {
 const page = basePage + round - 1;
 const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, page) : P.list(page, 1, popts));
 for (const it of parsed?.items || []) {
+if (cap && rec.items.length >= cap) break; // --per N: cap terpenuhi
 const ref = P.itemRef(it);
 if (ref && seen[i].has(ref)) continue;
 if (ref) seen[i].add(ref);
@@ -5296,7 +5298,7 @@ else { rec.ok = false; rec.error = e?.message || String(e); alive[i] = false; }
 }
 rec.total = rec.items.length;
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `+${fresh} (total ${rec.total})` : `gagal — ${rec.error}`}`);
-if (rec.ok && fresh === 0) alive[i] = false; // halaman kosong / stagnan
+if (rec.ok && (fresh === 0 || (cap && rec.total >= cap))) alive[i] = false; // kosong / stagnan / cap --per terpenuhi
 }
 }
 return results;
@@ -5523,6 +5525,8 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
 - --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
+- --per N batasi max video per provider (default tak terbatas; scan stop
+  begitu semua provider mencapai cap-nya)
 - TTY: default vertikal (turun, 1 kolom) + thumbnail per item;
   --col N = grid menyamping N kolom (2-8) kalau mau layout lama
 - lihat LEGAL.md sebelum menggunakan`;
@@ -5532,6 +5536,7 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 async function cmdMp(pos, flags, opts) {
 opts.thumbs = !flags["no-thumbs"];
 if (flags.col) opts.gridCols = flags.col;
+if (flags.per) opts.perProvider = flags.per;
 const sub = pos[0];
 const rest = pos.slice(1);
 if (!sub) {
@@ -5604,6 +5609,7 @@ delay: { short: "d", type: "int", min: 0, max: 60000 },
 from: { short: "f", type: "string" },
 "no-thumbs": { short: "T", type: "bool" },
 "col": { type: "int", min: 1, max: 8 },
+per: { type: "int", min: 1 }, // max video per provider (mp search/list)
 resume: { short: "R", type: "bool" },
 "keep-ts": { short: "k", type: "bool" },
 fast: { short: "F", type: "bool" },
@@ -6507,6 +6513,17 @@ check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp i
 check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
 check(Object.keys(MP_PROVIDERS).length === 7, "mp registry 7 provider");
 }
+{
+// --per N: cap item per provider (provider di-mock, tanpa jaringan)
+const oS = MP_PROVIDERS.kb.search, oL = MP_PROVIDERS.kb.list;
+MP_PROVIDERS.kb.search = async () => { console.log(JSON.stringify({ total: 5, items: [1, 2, 3, 4, 5].map((n) => ({ slug: "s" + n })) })); };
+MP_PROVIDERS.kb.list = MP_PROVIDERS.kb.search;
+const rC = await mpRunAll("search", "q", 1, ["kb"], { json: true, perProvider: 3 });
+check(rC[0].items.length === 3 && rC[0].total === 3, "mp --per 3 batasi item ke 3");
+const rU = await mpRunAll("search", "q", 1, ["kb"], { json: true });
+check(rU[0].items.length === 5, "mp tanpa --per = tanpa cap (5 item)");
+MP_PROVIDERS.kb.search = oS; MP_PROVIDERS.kb.list = oL;
+}
 
 await selftestNet(check);
 
@@ -6556,6 +6573,7 @@ flags umum:
  -q --quiet       minimal output     -v --verbose   detail
  -J --json        output mesin       -D --dry-run   rencanakan saja
  -P --providers P subset provider mode mp (default semua 7)
+--per N max video per provider (mode mp; default tak terbatas)
 
 flags download (search/dl):
  -l --lang en     bahasa mirror      -o --out DIR   direktori output

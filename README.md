@@ -267,6 +267,8 @@ pemiliknya).
 Yang ambigu dicoba berurutan; `E_NOTFOUND`/`E_PARSE`/`E_NET`/`E_HTTP`
 = fall-through ke kandidat berikutnya, `E_BLOCKED`/`E_DEP` = stop.
 - `-P/--providers kb,rt` batasi subset provider; tanpa nilai = semua 7.
+- `--per N` batasi max video per provider (default tak terbatas); scan
+ berhenti begitu semua provider mencapai cap-nya.
 - Flag download (`-o`, `-r`, `-w`, `-k`, dst) berlaku seperti di
 provider biasa; tiap provider tetap pake anti-block & DoH fallback-nya.
 
