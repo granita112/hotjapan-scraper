@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.3";
+const VERSION = "2.10.4";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -5163,6 +5163,7 @@ return { lines, parsed };
  * stagnan atau fetch-nya gagal. @returns {Array<{provider,label,ok,total,items,error?}>} */
 async function mpRunAll(mode, arg, pages, keys, dlOpts) {
 const PAUSE = 2000;
+const basePage = mode === "list" ? Math.max(1, Number(arg) || 1) : 1;
 const rounds = pages === 0 ? 100 : Math.max(1, pages);
 const results = keys.map((key) => ({ provider: key, label: MP_PROVIDERS[key].label, ok: true, total: 0, items: [], error: null }));
 const seen = keys.map(() => new Set());
@@ -5179,7 +5180,8 @@ if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}] h${round}…`);
 const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat };
 let fresh = 0;
 try {
-const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, round) : P.list(round, 1, popts));
+const page = basePage + round - 1;
+const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, page) : P.list(page, 1, popts));
 for (const it of parsed?.items || []) {
 const ref = P.itemRef(it);
 if (ref && seen[i].has(ref)) continue;
@@ -5224,8 +5226,10 @@ if (!rec.ok) { LOG.err(`[${P.label}] ${rec.error}`); continue; }
 if (!rec.items.length) { LOG.note(`[${P.label}] 0 hasil`); continue; }
 LOG.note(`── ${P.label} (${rec.items.length}) ──`);
 for (const it of rec.items) {
-flat.push({ key: rec.provider, ref: P.itemRef(it) });
-console.log(`${String(flat.length).padStart(3)} [${rec.provider}] ${P.itemRef(it)}  ${it.title || it.slug || it.id || it.code || ""}`);
+const ref = P.itemRef(it);
+flat.push({ key: rec.provider, ref });
+console.log(`${String(flat.length).padStart(3)} [${rec.provider}] ${ref}  ${it.title || it.slug || it.id || it.code || ""}`);
+await renderThumbUrl(it.thumb, ref, dlOpts); // kitty/chafa; -T & non-TTY otomatis lewati
 }
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
@@ -5362,7 +5366,7 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 
 - tanpa subcommand (TTY): menu — cari semua / list semua / input manual
 - search/list: sekuen di semua provider (state global singleton);
- hasil gabungan + label provider; TTY = daftar nomor + pick download
+ hasil gabungan + label provider; TTY = daftar nomor + thumbnail + pick download
 - info/dl: target URL/ID/kode auto-detect provider (host URL > heuristik
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
@@ -5372,6 +5376,7 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 
 /** Dispatcher `mp <subcommand>`. */
 async function cmdMp(pos, flags, opts) {
+opts.thumbs = !flags["no-thumbs"];
 const sub = pos[0];
 const rest = pos.slice(1);
 if (!sub) {
