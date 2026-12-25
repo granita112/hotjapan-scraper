@@ -29,12 +29,12 @@ Flag lengkap di `--help`. Yang sering kepake:
 - `--json` — output mesin
 - `--dry-run` — cuma rencana, nggak unduh
 
-## UX interaktif (v2.7.0)
+## UX interaktif (v2.7.0+)
 
-Di terminal (TTY), semua provider (`kb`, `xh`, `js`, `bi`, plus `missav`)
-nampilin **thumbnail inline** di `list`, `search`, dan `info`. Thumbnail
-dirender pakai kitty graphics kalau didukung, fallback ke `chafa`. Matiin
-dengan `-T` / `--no-thumbs`.
+Di terminal (TTY), semua provider (`kb`, `xh`, `js`, `bi`, `rt`, `xv`,
+plus `missav`) nampilin **thumbnail inline** di `list`, `search`, dan
+`info`. Thumbnail dirender pakai kitty graphics kalau didukung, fallback
+ke `chafa`. Matiin dengan `-T` / `--no-thumbs`.
 
 `list` / `search` juga langsung masuk **picker interaktif** setelah scan
 selesai — atau setelah scan dihentikan dengan Ctrl+C (hasil yang sudah
@@ -42,8 +42,8 @@ terkumpul tetap bisa dipilih). Alur picker:
 
 - Pilih nomor: single (`1`) atau batch (`1,3,5` / `1-5`), kosong = keluar.
 - Pilih kualitas sebelum batch download:
-  - `bi` & `xh`: menu dinamis dari master m3u8 (mis. 480x854/720x1280,
-    144p–1080p); default 720p.
+  - `bi`, `xh`, `rt` & `xv`: menu dinamis dari master m3u8 (mis.
+    480x854/720x1280, 144p–2160p, 240p–1080p); default 720p.
   - `kb` & `js`: opsi default (kualitas asli video).
 - Ctrl+C saat download menghentikan batch dan **kembali ke picker**.
 - Output non-TTY (pipe/redirect) dan `-J/--json` tetap kompatibel:
@@ -158,6 +158,76 @@ node hotjapan-scraper.mjs bi dl <slug|url> [...] [-o DIR] [-w N] [--res WxH] [-k
 - Embed yang pakai host selain `vidara.to` (mis. `ystream.id`) ditolak
   dengan pesan `embed tidak didukung: <host>`.
 - Validasi hasil sama kayak `kb`; butuh `ffmpeg` terpasang.
+
+## Provider redtube.com (barat)
+
+Provider Barat/umum `redtube.com` lewat subcommand `rt`. **Bisa unduh
+video full** via HLS multi-variant (240p–1080p). Halaman video menyimpan
+endpoint HLS bertoken base64 di `mainRoll.mediaDefinition`
+(`"format":"hls","videoUrl":"/media/hls?s=<token>"`). Endpoint itu
+(dengan UA browser + Referer halaman video) mengembalikan JSON daftar
+master `m3u8` per kualitas; master-nya berisi satu `#EXT-X-STREAM-INF` +
+URI variant relatif (di-resolve terhadap URL master, query tanda tangan
+dijaga). Token HLS kadaluarsa, jadi diambil fresh tiap kali download.
+Segmen `.ts` variant yang dipilih diunduh paralel di Node (`node:https`),
+lalu di-concat `ffmpeg` dari file lokal -> `.mp4` valid, jadi nggak depend
+ke DNS system. Kalau DNS lokal nge-sinkhole
+`redtube.com` / CDN-nya (`internetpositif.ioh.co.id`), fetch otomatis
+fallback ke DoH (Cloudflare/Google) + connect-to-IP dengan SNI — pola
+yang sama kayak `kb`.
+
+```sh
+node hotjapan-scraper.mjs rt list [page] [--pages N]
+node hotjapan-scraper.mjs rt search "kata" [--pages N]
+node hotjapan-scraper.mjs rt info <id|url>
+node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
+```
+
+- `rt list` video terbaru via `/newest` (halaman 2+ = `/newest?page=N`).
+- `rt search` pakai `/?search=<q>&page=N` (server-side).
+- `rt info <id|url>` nampilin judul, durasi, master m3u8, daftar variant,
+ dan thumb; target bisa id angka polos atau URL lengkap.
+- `rt dl` unduh video full: ambil token HLS fresh -> daftar variant
+ (240p/480p/720p/1080p) -> pilih variant (`--res WxH`, default 720p; menu
+ kualitas muncul di mode interaktif) -> segmen `.ts` paralel -> `ffmpeg`
+ concat lokal -> `.mp4`.
+- `-o/--out DIR` tempat simpan; `-w N` concurrency segmen (default 8);
+ `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
+ sama kayak `kb`. Butuh `ffmpeg` terpasang.
+
+## Provider xvideos.com (barat)
+
+Provider Barat/umum `xvideos.com` lewat subcommand `xv`. **Bisa unduh
+video full** via master `m3u8` multi-variant (250p–1080p) yang tertanam di
+halaman video (`https://hls-cdn77.xvideos-cdn.com/<signed>/<uuid>/
+hls.m3u8`, URL bertanda tangan yang memuat expiry). Link MP4 langsung
+403, tapi rantai m3u8-nya jalan; master di-refetch fresh tiap download
+karena token kadaluarsa. Segmen `.ts` variant yang dipilih diunduh
+paralel di Node (`node:https`), lalu di-concat `ffmpeg` dari file lokal
+-> `.mp4` valid, jadi nggak depend ke DNS system. Kalau DNS lokal
+nge-sinkhole `xvideos.com` / CDN-nya (`internetpositif.ioh.co.id`),
+fetch otomatis fallback ke DoH (Cloudflare/Google) + connect-to-IP
+dengan SNI — pola yang sama kayak `kb`.
+
+```sh
+node hotjapan-scraper.mjs xv list [page] [--pages N]
+node hotjapan-scraper.mjs xv search "kata" [--pages N]
+node hotjapan-scraper.mjs xv info <kode|path|url>
+node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
+```
+
+- `xv list` video baru beranda (halaman 2+ = `/new/<n>`).
+- `xv search` pakai `/?k=<q>` (server-side; `&p=N` berpaginasi).
+- `xv info` nampilin judul, durasi, master m3u8, daftar variant, dan
+ thumb; target bisa kode polos (mis. `otplfvk8f9b`), path
+ `/video.<kode>/<slug>`, atau URL lengkap.
+- `xv dl` unduh video full: ambil master m3u8 fresh -> variant
+ (250p/360p/480p/720p/1080p) -> pilih variant (`--res WxH`, default 720p;
+ menu kualitas muncul di mode interaktif) -> segmen `.ts` paralel ->
+ `ffmpeg` concat lokal -> `.mp4`.
+- `-o/--out DIR` tempat simpan; `-w N` concurrency segmen (default 8);
+ `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
+ sama kayak `kb`. Butuh `ffmpeg` terpasang.
 
 ## Anti-block
 

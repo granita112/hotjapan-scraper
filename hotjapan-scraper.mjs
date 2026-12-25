@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.7.0";
+const VERSION = "2.8.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -1576,8 +1576,24 @@ if (opts.json) console.log(JSON.stringify({ status: "done", file: tsPath, segmen
 return tsPath;
 }
 function decodeEntities(s) {
-return s.replace(/&(amp|quot|#0?39|lt|gt);/g,
-(_, e) => ({ amp: "&", quot: '"', "#039": "'", "#39": "'", lt: "<", gt: ">" })[e]);
+const named = {
+amp: "&", quot: '"', lt: "<", gt: ">", apos: "'",
+rsquo: "\u2019", lsquo: "\u2018",
+ldquo: "\u201c", rdquo: "\u201d",
+ndash: "\u2013", mdash: "\u2014", hellip: "\u2026",
+bull: "\u2022", middot: "\u00b7",
+lpar: "(", rpar: ")", comma: ",",
+};
+return String(s).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi,
+(_, e) => {
+const low = e.toLowerCase();
+if (named[low]) return named[low];
+if (low[0] === "#") {
+const code = low[1] === "x" ? parseInt(low.slice(2), 16) : parseInt(low.slice(1), 10);
+return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : `&${e};`;
+}
+return `&${e};`;
+});
 }
 
 function cleanFileName(name, fallback) {
@@ -3951,6 +3967,866 @@ async function cmdBi(pos, flags, opts) {
 }
 
 
+// ── provider barat: redtube.com (rt) & xvideos.com (xv) ──
+// Kedua situs tidak butuh login untuk playlist HLS. RedTube: halaman video
+// berisi mediaDefinition HLS bertoken (base64, kadaluarsa) -> /media/hls?s=...
+// -> JSON daftar master m3u8 per kualitas -> variant -> segmen .ts.
+// xVideos: halaman video memuat master m3u8 langsung -> variant -> .ts.
+// Kalau DNS lokal nge-sinkhole host-nya (internetpositif.ioh.co.id),
+// fetch otomatis fallback ke DoH (Cloudflare/Google) + connect-to-IP dengan
+// SNI (pola sama kayak kb). Segmen video diunduh paralel di Node (bukan
+// ffmpeg) lalu di-concat ffmpeg dari file lokal, jadi nggak depend ke
+// DNS system untuk segmennya.
+
+const WEST_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+/** Resolver DoH + state host yang ke-sinkhole (pola kb; endpoint sama). */
+const westDohCache = new Map();
+const westSinkholed = new Set();
+async function westDohResolve(host, { refresh = false } = {}) {
+ if (!refresh && westDohCache.has(host)) return westDohCache.get(host);
+ for (const ep of [
+  `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
+  `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`,
+ ]) {
+  try {
+   const r = await fetch(ep, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(9000) });
+   const j = await r.json();
+   const a = (j.Answer || []).filter((x) => x.type === 1).map((x) => x.data);
+   if (a.length) { westDohCache.set(host, a); return a; }
+  } catch { }
+ }
+ return [];
+}
+
+/** Tanda error yang mengindikasikan sinkhole / masalah jaringan lokal. */
+const WEST_NET_ERR = /does not match certificate|altnames|SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPROTO|timeout|socket hang up/i;
+
+/** Satu fetch node:https; useDoh = connect ke IP hasil DoH + SNI host. */
+async function westFetchOnce(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, maxRedirects = 5, binary = false, useDoh = false, ipIdx = 0 } = {}) {
+ const u = new URL(url);
+ const mod = await import("node:https");
+ const h = {
+  "user-agent": WEST_UA,
+  "accept": binary ? "*/*" : "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+  "accept-language": "en-US,en;q=0.9",
+  ...(ref ? { "referer": ref } : {}),
+  ...headers,
+ };
+ let reqOpts;
+ if (useDoh) {
+  const ips = await westDohResolve(u.hostname);
+  if (!ips.length) throw new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET");
+  const ip = ips[ipIdx % ips.length];
+  h.Host = u.hostname;
+  reqOpts = { host: ip, port: u.port || 443, servername: u.hostname, method, path: u.pathname + u.search, headers: h };
+ } else {
+  reqOpts = { host: u.hostname, port: u.port || 443, method, path: u.pathname + u.search, headers: h };
+ }
+ return new Promise((resolve, reject) => {
+  const req = mod.request(reqOpts, (r) => {
+   if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+    r.resume();
+    resolve(westFetch(new URL(r.headers.location, u).toString(), { method, headers, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary, useDoh, ipIdx }));
+    return;
+   }
+   const c = []; r.on("data", (d) => c.push(d));
+   r.on("end", () => {
+    const buf = Buffer.concat(c);
+    resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
+   });
+  });
+  req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+  req.on("error", reject);
+  req.end();
+ });
+}
+
+/** westFetch + retry transient (429/5xx/timeout); fallback DoH kalau host
+ * ke-sinkhole DNS lokal (deteksi dari error TLS/net, diingat per-host). */
+async function westFetch(url, opts = {}) {
+ const retries = opts.retries ?? 3;
+ let lastErr;
+ for (let attempt = 0; attempt < retries; attempt++) {
+  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+  const useDoh = opts.useDoh || westSinkholed.has(new URL(url).hostname);
+  try {
+   const r = await westFetchOnce(url, { ...opts, useDoh, ipIdx: attempt });
+   if (r.status === 429 || r.status >= 500) { lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP"); }
+   else return r;
+  } catch (e) {
+   lastErr = e;
+   if (!useDoh && WEST_NET_ERR.test(String(e?.message || e))) westSinkholed.add(new URL(url).hostname);
+  }
+  await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
+ }
+ if (lastErr instanceof ScrapeError) throw lastErr;
+ throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+}
+
+/** Unduh video full dari playlist HLS: segmen .ts diunduh paralel di Node
+ * (westFetch, DoH-capable) -> file lokal -> ffmpeg concat -> .mp4 valid.
+ * Playlist master (isi #EXT-X-STREAM-INF) dipecah dulu ke variant terbesar. */
+async function westDownloadHls(playlistUrl, outBase, opts = {}) {
+ if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduhan barat butuh ffmpeg", "E_DEP");
+ const ref = opts.ref || "";
+ let plUrl = playlistUrl;
+ let pl = (await westFetch(plUrl, { ref, binary: true })).body.toString("utf8");
+ if (pl.includes("#EXT-X-STREAM-INF")) {
+  const variants = [...pl.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)].map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
+  if (variants.length) {
+   variants.sort((a, b) =>
+    (Number((b.inf.match(/BANDWIDTH=(\d+)/) || [0, 0])[1]) || 0) -
+    (Number((a.inf.match(/BANDWIDTH=(\d+)/) || [0, 0])[1]) || 0));
+   plUrl = new URL(variants[0].uri, plUrl).toString();
+   pl = (await westFetch(plUrl, { ref, binary: true })).body.toString("utf8");
+  }
+ }
+ const segs = pl.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+ const total = segs.length;
+ if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
+ const segPaths = segs.map((s) => new URL(s, plUrl).toString());
+ const segDir = outBase + ".segs";
+ fs.mkdirSync(segDir, { recursive: true });
+ const workers = opts.workers ?? 8;
+ let idx = 0, lastPct = -25;
+ const t0 = Date.now();
+ const failed = [];
+ async function dlOne() {
+  while (!STOP) {
+   const i = idx++;
+   if (i >= total) return;
+   const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
+   let ok = false;
+   for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+    if (STOP) break;
+    try {
+     const r = await westFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
+     if (!r.ok) throw new Error("HTTP " + r.status);
+     if (!r.body || r.body.length < 1000) throw new Error("segment terlalu kecil");
+     fs.writeFileSync(name, r.body);
+     ok = true;
+    } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
+   }
+   if (!ok) failed.push(i + 1);
+   const pct = Math.round((Math.min(idx, total) / total) * 100);
+   if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
+  }
+ }
+ await Promise.all(Array.from({ length: workers }, dlOne));
+ if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+ if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
+ const listFile = path.join(segDir, "list.txt");
+ fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+ const outMp4 = outBase + ".mp4";
+ const tmpMp4 = outMp4 + ".part";
+ const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+ let ferr = "";
+ ff.stderr.on("data", (d) => (ferr += d.toString()));
+ const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
+ const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+ const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+ clearTimeout(ffKill);
+ clearInterval(ffStop);
+ if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+ if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+ kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+ fs.renameSync(tmpMp4, outMp4);
+ if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
+ const size = fs.statSync(outMp4).size;
+ if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
+ return outMp4;
+}
+
+
+/** Pilih variant terdekat dengan --res (default 720p); by luas piksel. */
+function pickVariantByRes(variants, res) {
+  if (!variants || !variants.length) return null;
+  let target = 1280 * 720;
+  if (res) {
+    const m = String(res).match(/(\d{2,4})x(\d{2,4})/i);
+    if (m) target = parseInt(m[1], 10) * parseInt(m[2], 10);
+    else {
+      const p = String(res).match(/^(\d{2,4})p$/i);
+      if (p) { const h = parseInt(p[1], 10); target = Math.round(h * (16 / 9)) * h; }
+    }
+  }
+  const scored = variants.map((v) => ({
+    ...v,
+    area: (v.w || 0) * (v.h || 0),
+    diff: Math.abs((v.w || 0) * (v.h || 0) - target),
+  }));
+  scored.sort((a, b) => a.diff - b.diff || b.area - a.area);
+  return scored[0];
+}
+
+// ── RedTube (rt) ──
+const RT_HOST = "www.redtube.com";
+
+async function rtFetch(url, opts = {}) {
+  return westFetch(url, opts);
+}
+
+/** Parse kartu video RedTube: <li data-video-id data-testid="video-box">. */
+function rtParseCards(html) {
+  const items = [];
+  const seen = new Set();
+  const re = /<li[^>]*data-video-id="(\d+)"[^>]*data-testid="video-box"[\s\S]*?<\/li>/g;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const id = m[1];
+    if (!id || seen.has(id)) continue;
+    const b = m[0];
+    const titleRaw =
+      (b.match(/<a[^>]*title="([^"]*)"[^>]*class="video-title-text/) || [])[1] ||
+      (b.match(/class="video-title-text[^"]*"[^>]*title="([^"]*)"/) || [])[1] ||
+      (b.match(/<img[^>]*alt="([^"]*)"/) || [])[1] || "";
+    const thumbRaw = (b.match(/data-o_thumb="([^"]+)"/) || b.match(/data-src="(https?:[^"]+)"/) || [])[1] || "";
+    const duration = ((b.match(/<span[^>]*class="[^"]*tm_video_duration[^"]*"[^>]*>([^<]*)<\/span>/) || [])[1] || "").trim();
+    seen.add(id);
+    items.push({
+      id, slug: id,
+      title: decodeEntities(titleRaw).replace(/\s+/g, " ").trim() || null,
+      duration,
+      url: `https://${RT_HOST}/${id}`,
+      thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null,
+    });
+  }
+  return items;
+}
+
+/** Parse halaman video RedTube: judul, durasi, thumb, endpoint HLS bertoken. */
+function rtParseVideoPage(html, pageUrl) {
+  const s = String(html || "");
+  const id = (String(pageUrl || "").match(/redtube\.com\/(\d+)/) || [])[1] || "";
+  const ogTitle = (s.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1] || "";
+  const jsTitle = (s.match(/"video_title"\s*:\s*"((?:[^"\\]|\\.)*)"/) || [])[1] || "";
+  const rawTitle = ogTitle || jsTitle || (s.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
+  const title = decodeEntities(rawTitle).replace(/\s+-\s+Free Sex Video.*$/i, "").replace(/\s+/g, " ").trim();
+  const ogImage = (s.match(/<meta[^>]*property="og:image"[^>]*content="([^"]*)"/i) || [])[1] || "";
+  const poster = (s.match(/"poster"\s*:\s*"((?:[^"\\]|\\.)*)"/) || [])[1] || "";
+  let thumbRaw = ogImage || poster;
+  if (thumbRaw.includes("\\/")) {
+    try { thumbRaw = JSON.parse(`"${thumbRaw}"`); } catch { thumbRaw = thumbRaw.replace(/\\\//g, "/"); }
+  }
+  const durM = s.match(/"video_duration"\s*:\s*"(\d+)"/) || s.match(/"duration"\s*:\s*(\d+)/);
+  const duration = durM ? Number(durM[1]) : null;
+  const hlsM = s.match(/"format"\s*:\s*"hls"\s*,\s*"videoUrl"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  let hlsPath = hlsM ? hlsM[1] : "";
+  if (hlsPath.includes("\\/")) {
+    try { hlsPath = JSON.parse(`"${hlsPath}"`); } catch { hlsPath = hlsPath.replace(/\\\//g, "/"); }
+  }
+  const hlsUrl = hlsPath ? new URL(hlsPath, `https://${RT_HOST}/`).toString() : null;
+  return { id, slug: id, title, thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null, duration, hlsUrl, pageUrl };
+}
+
+/** Validasi target rt: id angka atau URL redtube.com/<id>. */
+function rtValidateTarget(t) {
+  const s = String(t).trim();
+  if (/^https:\/\/(?:www\.)?redtube\.com\/\d+(?:\/)?(?:[?#].*)?$/i.test(s)) {
+    return s.replace(/^https:\/\/(?:www\.)?redtube\.com/i, `https://${RT_HOST}`);
+  }
+  if (/^\d{4,}$/.test(s)) return `https://${RT_HOST}/${s}`;
+  throw new ArgError(`target rt harus id angka atau URL redtube: "${s}"`);
+}
+
+/** Ambil daftar variant HLS RedTube + resolusi asli dari master m3u8. */
+async function rtFetchVariants(video) {
+  if (!video.hlsUrl) throw new ScrapeError("endpoint HLS tak ditemukan di halaman video", "E_PARSE");
+  const r = await rtFetch(video.hlsUrl, { ref: video.pageUrl });
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} endpoint HLS`, classifyHttp(r.status));
+  let arr;
+  try { arr = JSON.parse(r.body); } catch { throw new ScrapeError("response HLS bukan JSON", "E_PARSE"); }
+  if (!Array.isArray(arr)) throw new ScrapeError("response HLS tidak berisi daftar variant", "E_PARSE");
+  const resolved = await Promise.all(arr.map(async (it) => {
+    if (!it || !it.videoUrl) return null;
+    const masterUrl = String(it.videoUrl);
+    let w = 0, h = 0;
+    try {
+      const mr = await rtFetch(masterUrl, { ref: video.pageUrl });
+      if (mr.ok) {
+        const rm = mr.body.match(/RESOLUTION=(\d+)x(\d+)/);
+        if (rm) { w = parseInt(rm[1], 10); h = parseInt(rm[2], 10); }
+      }
+    } catch { }
+    if (!w || !h) {
+      const q = parseInt(String(it.quality || ""), 10);
+      if (q > 0) { h = q; w = Math.round(q * 16 / 9); }
+    }
+    if (!w || !h) return null;
+    return { w, h, uri: masterUrl, quality: String(it.quality || h), defaultQuality: !!it.defaultQuality };
+  }));
+  const out = [];
+  const seen = new Set();
+  for (const v of resolved) {
+    if (!v) continue;
+    const key = `${v.w}x${v.h}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v);
+  }
+  if (!out.length) throw new ScrapeError("tidak ada variant HLS yang bisa dipakai", "E_PARSE");
+  return out;
+}
+
+/** Metadata lengkap RedTube + variant HLS; token diambil fresh tiap panggilan. */
+async function rtVideo(target, res = null) {
+  const u = rtValidateTarget(target);
+  const r = await rtFetch(u, { ref: `https://${RT_HOST}/` });
+  if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${target}`, "E_NOTFOUND");
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+  const v = rtParseVideoPage(r.body, r.url || u);
+  if (!v.hlsUrl) throw new ScrapeError("endpoint HLS tak ditemukan di halaman video", "E_PARSE");
+  v.variants = await rtFetchVariants(v);
+  const best = pickVariantByRes(v.variants, res);
+  v.m3u8 = best ? best.uri : v.variants[0].uri;
+  return v;
+}
+
+/** Unduh video full RedTube via ffmpeg dari master m3u8 variant terpilih. */
+async function rtDownloadHls(video, outBase, opts = {}) {
+ const best = pickVariantByRes(video.variants, opts.res);
+ const variantUrl = best ? best.uri : video.m3u8;
+ return westDownloadHls(variantUrl, outBase, { ref: `https://${RT_HOST}/`, workers: opts.workers, quiet: opts.quiet, keepTs: opts.keepTs });
+}
+
+function rtHelpText() {
+  return `provider redtube.com (barat/umum; unduh video FULL):
+node hotjapan-scraper.mjs rt list [page] [--pages N]
+node hotjapan-scraper.mjs rt search <query> [--pages N]
+node hotjapan-scraper.mjs rt info <id|url>
+node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
+
+- rt list: video terbaru (/newest); rt search: /?search=<q>
+- rt info: metadata (judul, durasi, m3u8) + daftar variant HLS
+- rt dl: unduh video full (HLS multi-variant -> segmen paralel -> ffmpeg lokal -> .mp4);
+ --res WxH pilih variant (default 720p; tersedia 240p-1080p)
+- token HLS diambil fresh dari halaman video tiap download (kadaluarsa)
+- fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
+- -J/--json untuk output mesin; -o DIR out
+- lihat LEGAL.md sebelum menggunakan`;
+}
+
+async function cmdRtList(startPage, maxPages, opts) {
+  const base = `https://${RT_HOST}`;
+  const pageUrl = (p) => (p <= 1 ? `${base}/newest` : `${base}/newest?page=${p}`);
+  const interactive = isInteractive(opts);
+  const items = [];
+  const seen = new Set();
+  let pages = 0;
+  if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
+  try {
+    for (let p = startPage; ; p++) {
+      if (STOP) break;
+      const drawn = p - startPage + 1;
+      if (maxPages > 0 && drawn > maxPages) break;
+      if (maxPages === 0 && drawn > 100) break;
+      let r;
+      try { r = await rtFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
+      if (STOP) break;
+      if (r.status === 404) break;
+      if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+      const cards = rtParseCards(r.body);
+      let fresh = 0;
+      for (const c of cards) {
+        if (STOP) break;
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        items.push(c);
+        fresh++;
+        if (interactive) await printProviderCard(items.length, c, opts);
+      }
+      pages = p;
+      if (STOP) break;
+      if (!cards.length || (p > startPage && fresh === 0)) break;
+      const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+      if (atCap) break;
+      await new Promise((x) => setTimeout(x, DELAY_MS));
+    }
+  } finally { CUR_CTL = null; }
+  if (STOP) LOG.warn(`scan dihentikan — ${items.length} hasil terkumpul`);
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "redtube", kind: "list", pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!interactive) {
+    if (!items.length) { console.log("(tidak ada video)"); return; }
+    for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+    return;
+  }
+  if (!items.length) { LOG.note("(tidak ada video)"); return; }
+  await providerInteractiveLoop(items, opts, {
+    getQualities: async (first) => {
+      try {
+        const v = await rtVideo(first.url, opts.res);
+        return makeResOptions(v.variants, opts.res);
+      } catch { return singleQualityOptions({ res: opts.res }); }
+    },
+    download: (it, o) => cmdRtDl([it.url], o),
+  });
+}
+
+async function cmdRtSearch(query, maxPages, opts) {
+  const base = `https://${RT_HOST}`;
+  const pageUrl = (p) => (p <= 1
+    ? `${base}/?search=${encodeURIComponent(query)}`
+    : `${base}/?search=${encodeURIComponent(query)}&page=${p}`);
+  const interactive = isInteractive(opts);
+  const items = [];
+  const seen = new Set();
+  let pages = 0;
+  if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
+  try {
+    for (let p = 1; ; p++) {
+      if (STOP) break;
+      const drawn = p;
+      if (maxPages > 0 && drawn > maxPages) break;
+      if (maxPages === 0 && drawn > 100) break;
+      let r;
+      try { r = await rtFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
+      if (STOP) break;
+      if (r.status === 404) break;
+      if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+      const cards = rtParseCards(r.body);
+      let fresh = 0;
+      for (const c of cards) {
+        if (STOP) break;
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        items.push(c);
+        fresh++;
+        if (interactive) await printProviderCard(items.length, c, opts);
+      }
+      pages = p;
+      if (STOP) break;
+      if (!cards.length || (p > 1 && fresh === 0)) break;
+      const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+      if (atCap) break;
+      await new Promise((x) => setTimeout(x, DELAY_MS));
+    }
+  } finally { CUR_CTL = null; }
+  if (STOP) LOG.warn(`scan dihentikan — ${items.length} hasil terkumpul`);
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "redtube", kind: "search", query, pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!interactive) {
+    if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+    for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+    return;
+  }
+  if (!items.length) { LOG.note(`(tidak ada hasil untuk "${query}")`); return; }
+  await providerInteractiveLoop(items, opts, {
+    getQualities: async (first) => {
+      try {
+        const v = await rtVideo(first.url, opts.res);
+        return makeResOptions(v.variants, opts.res);
+      } catch { return singleQualityOptions({ res: opts.res }); }
+    },
+    download: (it, o) => cmdRtDl([it.url], o),
+  });
+}
+
+async function cmdRtInfo(target, opts) {
+  const v = await rtVideo(target, opts.res);
+  const out = {
+    provider: "redtube", kind: "info", id: v.id, slug: v.slug, title: v.title,
+    m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb,
+    variants: v.variants.map((it) => (`${it.w}x${it.h}`)), pageUrl: v.pageUrl,
+  };
+  if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+  console.log(`judul   : ${out.title || "-"}`);
+  console.log(`id      : ${out.id}`);
+  console.log(`durasi  : ${out.durationFmt || "?"}`);
+  console.log(`m3u8    : ${out.m3u8}`);
+  console.log(`variant : ${out.variants.join(", ")}`);
+  console.log(`thumb   : ${out.thumb || "-"}`);
+  console.log(`url     : ${out.pageUrl}`);
+  await renderThumbUrl(out.thumb, out.id || out.slug, opts);
+}
+
+async function cmdRtDl(targets, opts) {
+  const outDir = opts.out || ".";
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const t of targets) {
+    if (STOP) break;
+    const v = await rtVideo(t, opts.res);
+    await renderThumbUrl(v.thumb, v.id || v.slug, opts);
+    if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+    const safe = cleanFileName(v.title || v.slug, v.id);
+    const outBase = path.join(outDir, `rt-${safe}`);
+    LOG.action(`unduh ${v.title || v.id} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+    const out = await rtDownloadHls(v, outBase, { res: opts.res, quiet: opts.quiet });
+    LOG.ok(`simpan: ${out}`);
+  }
+}
+
+/** Dispatcher `rt <subcommand>`. */
+async function cmdRt(pos, flags, opts) {
+  const sub = pos[0];
+  const rest = pos.slice(1);
+  const rtOpts = { json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
+  if (!sub) { console.log(rtHelpText()); process.exitCode = 2; return; }
+  switch (sub) {
+    case "list": {
+      let startPage = 1;
+      const num = rest.find((x) => /^\d+$/.test(x));
+      if (num) {
+        startPage = parseInt(num, 10);
+        if (startPage < 1) throw new ArgError("halaman minimal 1");
+      }
+      await cmdRtList(startPage, flags.pages ?? 0, rtOpts);
+      break;
+    }
+    case "search": {
+      if (!rest.length) throw new ArgError("rt search butuh query");
+      await cmdRtSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, rtOpts);
+      break;
+    }
+    case "info": {
+      if (!rest.length) throw new ArgError("rt info butuh id/url");
+      await cmdRtInfo(rest[0], rtOpts);
+      break;
+    }
+    case "dl": {
+      if (!rest.length) throw new ArgError("rt dl butuh id/url");
+      STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "download";
+      try { await cmdRtDl(rest, rtOpts); } finally { CUR_CTL = null; }
+      break;
+    }
+    default: {
+      console.log(rtHelpText());
+      process.exitCode = 2;
+    }
+  }
+}
+
+// ── XVideos (xv) ──
+const XV_HOST = "www.xvideos.com";
+
+async function xvFetch(url, opts = {}) {
+  return westFetch(url, opts);
+}
+
+/** Parse kartu video XVideos: <div id="video_<kode>"> ... thumb/title/duration. */
+function xvParseCards(html) {
+  const items = [];
+  const seen = new Set();
+  const parts = String(html || "").split(/(?=<div id="video_)/);
+  for (const raw of parts) {
+    if (!raw.startsWith('<div id="video_')) continue;
+    const chunk = raw.split("</script>")[0];
+    const cm = chunk.match(/^<div id="video_([a-z0-9]+)"/);
+    if (!cm) continue;
+    const id = cm[1];
+    if (seen.has(id)) continue;
+    const href = (chunk.match(/<a[^>]*href="(\/video\.[^"]+)"/) || [])[1] || "";
+    if (!href) continue;
+    const titleRaw =
+      (chunk.match(/<p class="title"><a[^>]*title="([^"]*)"/) || [])[1] ||
+      (chunk.match(/<a[^>]*title="([^"]*)"[^>]*href="\/video\./) || [])[1] || "";
+    const thumbRaw = (chunk.match(/<img[^>]*data-src="([^"]+)"/) || chunk.match(/<img[^>]*data-sfwthumb="([^"]+)"/) || [])[1] || "";
+    const duration = ((chunk.match(/<span class="duration">([^<]*)<\/span>/) || [])[1] || "").trim();
+    seen.add(id);
+    items.push({
+      id,
+      slug: href.replace(/^\//, ""),
+      title: decodeEntities(titleRaw).replace(/\s+/g, " ").trim() || null,
+      duration,
+      url: `https://${XV_HOST}${href}`,
+      thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null,
+    });
+  }
+  return items;
+}
+
+/** Parse halaman video XVideos: judul, durasi, thumb, master m3u8. */
+function xvParseVideoPage(html, pageUrl) {
+  const s = String(html || "");
+  const id = (String(pageUrl || "").match(/video\.([a-z0-9]+)/i) || [])[1] || "";
+  const ogTitle = (s.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1] || "";
+  const rawTitle = ogTitle || (s.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
+  const title = decodeEntities(rawTitle).replace(/\s+-\s+XVIDEOS\.COM$/i, "").replace(/\s+/g, " ").trim();
+  const thumbRaw = (s.match(/<meta[^>]*property="og:image"[^>]*content="([^"]*)"/i) || [])[1] || "";
+  const thumb = thumbRaw ? decodeEntities(thumbRaw).trim() : null;
+  const duration = Number((s.match(/<meta[^>]*property="og:duration"[^>]*content="(\d+)"/i) || [])[1]) || null;
+  let hlsRaw =
+    (s.match(/https:\/\/hls-cdn[^"'\s<>]*\.m3u8[^"'\s<>]*/i) || [])[0] ||
+    (s.match(/https:\/\/[^"'\s<>]*\/hls\.m3u8[^"'\s<>]*/i) || [])[0] || "";
+  if (hlsRaw.includes("\\/")) hlsRaw = hlsRaw.replace(/\\\//g, "/");
+  const m3u8 = hlsRaw ? decodeEntities(hlsRaw) : null;
+  return { id, title, thumb, duration, m3u8, pageUrl };
+}
+
+/** Validasi target xv: kode polos, path /video.<kode>/<slug>, atau URL. */
+function xvValidateTarget(t) {
+  const s = String(t).trim();
+  if (/^https:\/\/(?:www\.)?xvideos\.com\/video\.[a-z0-9]+\/[^\s]*$/i.test(s)) {
+    return s.replace(/^https:\/\/(?:www\.)?xvideos\.com/i, `https://${XV_HOST}`);
+  }
+  if (/^\/?video\.[a-z0-9]+\/[^\s]*$/i.test(s)) {
+    return `https://${XV_HOST}/${s.replace(/^\/+/, "")}`;
+  }
+  if (/^[a-z0-9]{6,}$/i.test(s)) return `https://${XV_HOST}/video.${s}/_`;
+  throw new ArgError(`target xv harus kode video, path /video.<kode>/<slug>, atau URL xvideos: "${s}"`);
+}
+
+/** Parse master m3u8 XVideos -> daftar variant {w,h,uri}. */
+function xvParseVariants(body, masterUrl) {
+  const lines = String(body || "").split(/\r?\n/).map((l) => l.trim());
+  const variants = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^#EXT-X-STREAM-INF:/.test(lines[i])) {
+      const uri = lines[i + 1];
+      if (!uri || uri.startsWith("#")) continue;
+      const rm = lines[i].match(/RESOLUTION=(\d+)x(\d+)/);
+      variants.push({
+        w: rm ? parseInt(rm[1], 10) : 0,
+        h: rm ? parseInt(rm[2], 10) : 0,
+        uri: new URL(uri, masterUrl).toString(),
+      });
+    }
+  }
+  return variants;
+}
+
+/** Metadata lengkap XVideos + daftar variant dari master m3u8. */
+async function xvVideo(target, res = null) {
+  const u = xvValidateTarget(target);
+  const r = await xvFetch(u, { ref: `https://${XV_HOST}/` });
+  if (r.status === 404) throw new ScrapeError(`video tidak ditemukan: ${target}`, "E_NOTFOUND");
+  if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+  const v = xvParseVideoPage(r.body, r.url || u);
+ v.slug = v.id;
+  if (!v.m3u8) throw new ScrapeError("m3u8 tak ditemukan di halaman video", "E_PARSE");
+  const mr = await xvFetch(v.m3u8, { ref: `https://${XV_HOST}/` });
+  if (!mr.ok) throw new ScrapeError(`HTTP ${mr.status} master m3u8`, classifyHttp(mr.status));
+  v.variants = xvParseVariants(mr.body, v.m3u8);
+  const best = pickVariantByRes(v.variants, res);
+  v.variantUrl = best ? best.uri : v.m3u8;
+  return v;
+}
+
+/** Unduh video full XVideos via ffmpeg dari variant playlist terpilih. */
+async function xvDownloadHls(video, outBase, opts = {}) {
+ const best = pickVariantByRes(video.variants, opts.res);
+ const variantUrl = best ? best.uri : video.variantUrl;
+ return westDownloadHls(variantUrl, outBase, { ref: `https://${XV_HOST}/`, workers: opts.workers, quiet: opts.quiet, keepTs: opts.keepTs });
+}
+
+function xvHelpText() {
+  return `provider xvideos.com (barat/umum; unduh video FULL):
+node hotjapan-scraper.mjs xv list [page] [--pages N]
+node hotjapan-scraper.mjs xv search <query> [--pages N]
+node hotjapan-scraper.mjs xv info <kode|path|url>
+node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
+
+- xv list: video baru beranda (page 2+ via /new/<n>)
+- xv search: /?k=<q> (server-side)
+- xv info: metadata (judul, durasi, master m3u8) + daftar variant
+- xv dl: unduh video full (master m3u8 multi-variant -> segmen paralel -> ffmpeg lokal -> .mp4);
+ --res WxH pilih variant (default 720p; tersedia 250p-1080p)
+- target bisa kode polos (mis. otplfvk8f9b), path /video.<kode>/<slug>,
+ atau URL lengkap
+- fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
+- -J/--json untuk output mesin; -o DIR out
+- lihat LEGAL.md sebelum menggunakan`;
+}
+
+async function cmdXvList(startPage, maxPages, opts) {
+  const base = `https://${XV_HOST}`;
+  const pageUrl = (p) => (p <= 1 ? `${base}/` : `${base}/new/${p - 1}`);
+  const interactive = isInteractive(opts);
+  const items = [];
+  const seen = new Set();
+  let pages = 0;
+  if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
+  try {
+    for (let p = startPage; ; p++) {
+      if (STOP) break;
+      const drawn = p - startPage + 1;
+      if (maxPages > 0 && drawn > maxPages) break;
+      if (maxPages === 0 && drawn > 100) break;
+      let r;
+      try { r = await xvFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
+      if (STOP) break;
+      if (r.status === 404) break;
+      if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+      const cards = xvParseCards(r.body);
+      let fresh = 0;
+      for (const c of cards) {
+        if (STOP) break;
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        items.push(c);
+        fresh++;
+        if (interactive) await printProviderCard(items.length, c, opts);
+      }
+      pages = p;
+      if (STOP) break;
+      if (!cards.length || (p > startPage && fresh === 0)) break;
+      const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+      if (atCap) break;
+      await new Promise((x) => setTimeout(x, DELAY_MS));
+    }
+  } finally { CUR_CTL = null; }
+  if (STOP) LOG.warn(`scan dihentikan — ${items.length} hasil terkumpul`);
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "xvideos", kind: "list", pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!interactive) {
+    if (!items.length) { console.log("(tidak ada video)"); return; }
+    for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+    return;
+  }
+  if (!items.length) { LOG.note("(tidak ada video)"); return; }
+  await providerInteractiveLoop(items, opts, {
+    getQualities: async (first) => {
+      try {
+        const v = await xvVideo(first.url, opts.res);
+        return makeResOptions(v.variants, opts.res);
+      } catch { return singleQualityOptions({ res: opts.res }); }
+    },
+    download: (it, o) => cmdXvDl([it.url], o),
+  });
+}
+
+async function cmdXvSearch(query, maxPages, opts) {
+  const base = `https://${XV_HOST}`;
+  const pageUrl = (p) => (p <= 1
+    ? `${base}/?k=${encodeURIComponent(query)}`
+    : `${base}/?k=${encodeURIComponent(query)}&p=${p - 1}`);
+  const interactive = isInteractive(opts);
+  const items = [];
+  const seen = new Set();
+  let pages = 0;
+  if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
+  try {
+    for (let p = 1; ; p++) {
+      if (STOP) break;
+      const drawn = p;
+      if (maxPages > 0 && drawn > maxPages) break;
+      if (maxPages === 0 && drawn > 100) break;
+      let r;
+      try { r = await xvFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
+      if (STOP) break;
+      if (r.status === 404) break;
+      if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${pageUrl(p)}`, classifyHttp(r.status));
+      const cards = xvParseCards(r.body);
+      let fresh = 0;
+      for (const c of cards) {
+        if (STOP) break;
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        items.push(c);
+        fresh++;
+        if (interactive) await printProviderCard(items.length, c, opts);
+      }
+      pages = p;
+      if (STOP) break;
+      if (!cards.length || (p > 1 && fresh === 0)) break;
+      const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
+      if (atCap) break;
+      await new Promise((x) => setTimeout(x, DELAY_MS));
+    }
+  } finally { CUR_CTL = null; }
+  if (STOP) LOG.warn(`scan dihentikan — ${items.length} hasil terkumpul`);
+  if (opts.json) {
+    console.log(JSON.stringify({ provider: "xvideos", kind: "search", query, pages, total: items.length, items }, null, 2));
+    return;
+  }
+  if (!interactive) {
+    if (!items.length) { console.log(`(tidak ada hasil untuk "${query}")`); return; }
+    for (const it of items) console.log(`${it.id}\t${it.slug}\t${it.thumb || ""}`);
+    return;
+  }
+  if (!items.length) { LOG.note(`(tidak ada hasil untuk "${query}")`); return; }
+  await providerInteractiveLoop(items, opts, {
+    getQualities: async (first) => {
+      try {
+        const v = await xvVideo(first.url, opts.res);
+        return makeResOptions(v.variants, opts.res);
+      } catch { return singleQualityOptions({ res: opts.res }); }
+    },
+    download: (it, o) => cmdXvDl([it.url], o),
+  });
+}
+
+async function cmdXvInfo(target, opts) {
+  const v = await xvVideo(target, opts.res);
+  const out = {
+    provider: "xvideos", kind: "info", id: v.id, slug: v.slug, title: v.title,
+    m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb,
+    variants: v.variants.map((it) => (`${it.w}x${it.h}`)), pageUrl: v.pageUrl,
+  };
+  if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+  console.log(`judul   : ${out.title || "-"}`);
+  console.log(`id      : ${out.id}`);
+  console.log(`durasi  : ${out.durationFmt || "?"}`);
+  console.log(`m3u8    : ${out.m3u8}`);
+  console.log(`variant : ${out.variants.join(", ")}`);
+  console.log(`thumb   : ${out.thumb || "-"}`);
+  console.log(`url     : ${out.pageUrl}`);
+  await renderThumbUrl(out.thumb, out.id || "xv", opts);
+}
+
+async function cmdXvDl(targets, opts) {
+  const outDir = opts.out || ".";
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const t of targets) {
+    if (STOP) break;
+    const v = await xvVideo(t, opts.res);
+    await renderThumbUrl(v.thumb, v.id || "xv", opts);
+    if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+    const safe = cleanFileName(v.title || v.id, v.id || "xv");
+    const outBase = path.join(outDir, `xv-${safe}`);
+    LOG.action(`unduh ${v.title || v.id} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+    const out = await xvDownloadHls(v, outBase, { res: opts.res, quiet: opts.quiet });
+    LOG.ok(`simpan: ${out}`);
+  }
+}
+
+/** Dispatcher `xv <subcommand>`. */
+async function cmdXv(pos, flags, opts) {
+  const sub = pos[0];
+  const rest = pos.slice(1);
+  const xvOpts = { json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
+  if (!sub) { console.log(xvHelpText()); process.exitCode = 2; return; }
+  switch (sub) {
+    case "list": {
+      let startPage = 1;
+      const num = rest.find((x) => /^\d+$/.test(x));
+      if (num) {
+        startPage = parseInt(num, 10);
+        if (startPage < 1) throw new ArgError("halaman minimal 1");
+      }
+      await cmdXvList(startPage, flags.pages ?? 0, xvOpts);
+      break;
+    }
+    case "search": {
+      if (!rest.length) throw new ArgError("xv search butuh query");
+      await cmdXvSearch(validateQuery(rest.join(" ").trim()), flags.pages ?? 0, xvOpts);
+      break;
+    }
+    case "info": {
+      if (!rest.length) throw new ArgError("xv info butuh kode/path/url");
+      await cmdXvInfo(rest[0], xvOpts);
+      break;
+    }
+    case "dl": {
+      if (!rest.length) throw new ArgError("xv dl butuh kode/path/url");
+      STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "download";
+      try { await cmdXvDl(rest, xvOpts); } finally { CUR_CTL = null; }
+      break;
+    }
+    default: {
+      console.log(xvHelpText());
+      process.exitCode = 2;
+    }
+  }
+}
+
 function ask(rl, question) {
 return new Promise((resolve) => {
 let done = false;
@@ -4679,6 +5555,80 @@ TEST_NET = false;
 
 {
 const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-at-"));
+// ── test provider barat: rt (redtube) & xv (xvideos) ──
+{
+ const rtCardHtml =
+ '<li class="video-item" data-video-id="191208091" data-testid="video-box">' +
+ '<a title="Test &amp; Title" class="video-title-text" href="/191208091">T</a>' +
+ '<img data-o_thumb="https://ei-ph.rdtcdn.com/thumb/191208091.jpg" alt="Test &amp; Title" />' +
+ '<span class="video-properties tm_video_duration">7:59</span>' +
+ '</li>' +
+ '<li class="video-item" data-video-id="191208091" data-testid="video-box">' +
+ '<a title="Dup" class="video-title-text"></a></li>';
+ const rtc = rtParseCards(rtCardHtml);
+ check(rtc.length === 1 && rtc[0].id === "191208091", "rt: parseCards dedup id duplikat");
+ check(rtc[0].title === "Test & Title" && rtc[0].duration === "7:59", "rt: parseCards title/durasi");
+ check(rtc[0].url === "https://www.redtube.com/191208091" &&
+ rtc[0].thumb === "https://ei-ph.rdtcdn.com/thumb/191208091.jpg", "rt: parseCards url/thumb");
+ const rtVhtml = '<html><head><title>x</title>' +
+ '<meta property="og:title" content="Og &amp; Title"/>' +
+ '<meta property="og:image" content="https://ei-ph.rdtcdn.com/th.jpg"/></head><body>' +
+ '<script>var m = {"video_duration":"887","format":"hls","videoUrl":"\\/media\\/hls?s=AA=="};</script>' +
+ '</body></html>';
+ const rtp = rtParseVideoPage(rtVhtml, "https://www.redtube.com/191208091");
+ check(rtp.id === "191208091" && rtp.title === "Og & Title", "rt: parseVideoPage judul");
+ check(rtp.duration === 887 && rtp.thumb === "https://ei-ph.rdtcdn.com/th.jpg", "rt: parseVideoPage durasi/thumb");
+ check(rtp.hlsUrl === "https://www.redtube.com/media/hls?s=AA==", "rt: parseVideoPage token hls unescaped");
+ check(rtValidateTarget("191208091") === "https://www.redtube.com/191208091", "rt: target id polos");
+ check(rtValidateTarget("https://www.redtube.com/191208091/") === "https://www.redtube.com/191208091/", "rt: target URL");
+ let rtBad = null; try { rtValidateTarget("abc"); } catch (e) { rtBad = e; }
+ check(rtBad instanceof ArgError, "rt: target invalid ditolak");
+ const xvCardHtml =
+ '<div id="video_ab12cd34ef5"><div class="thumb">' +
+ '<a href="/video.ab12cd34ef5/sample-title"><img data-src="https://thumb-cdn77.xvideos-cdn.com/thumbs/ab12cd34ef5.jpg"/></a>' +
+ '<p class="title"><a href="/video.ab12cd34ef5/sample-title" title="Sample &amp; Video">S</a></p>' +
+ '<span class="duration">14 min</span></div></div><script></script>' +
+ '<div id="video_zzzz9998877"><a href="/video.zzzz9998877/other">' +
+ '<img data-src="https://thumb-cdn77.xvideos-cdn.com/thumbs/x.jpg"/>' +
+ '<p class="title"><a title="Other Video" href="/video.zzzz9998877/other">O</a></p>' +
+ '<span class="duration">3 min</span></div></div><script></script>' +
+ '<div id="video_ab12cd34ef5"><a href="/video.ab12cd34ef5/sample-title"></a></div></div>';
+ const xvc = xvParseCards(xvCardHtml);
+ check(xvc.length === 2 && xvc[0].id === "ab12cd34ef5" && xvc[1].id === "zzzz9998877", "xv: parseCards 2 kartu + dedup");
+ check(xvc[0].title === "Sample & Video" && xvc[0].duration === "14 min", "xv: parseCards title/durasi");
+ check(xvc[0].url === "https://www.xvideos.com/video.ab12cd34ef5/sample-title" &&
+ xvc[0].slug === "video.ab12cd34ef5/sample-title", "xv: parseCards url/slug");
+ check(xvc[0].thumb === "https://thumb-cdn77.xvideos-cdn.com/thumbs/ab12cd34ef5.jpg", "xv: parseCards thumb");
+ const xvVhtml = '<html><head><title>Sample - XVIDEOS.COM</title>' +
+ '<meta property="og:title" content="Sample Video - XVIDEOS.COM"/>' +
+ '<meta property="og:image" content="https://thumb-cdn77.xvideos-cdn.com/thumbs/x.jpg"/>' +
+ '<meta property="og:duration" content="872"/>' +
+ '</head><body><script>' +
+ 'var c = {src:"https://hls-cdn77.xvideos-cdn.com/signed/uuid/hls.m3u8"};' +
+ '</script></body></html>';
+ const xvp = xvParseVideoPage(xvVhtml, "https://www.xvideos.com/video.ab12cd34ef5/sample-title");
+ check(xvp.id === "ab12cd34ef5" && xvp.title === "Sample Video", "xv: parseVideoPage judul (suffix - XVIDEOS.COM terpotong)");
+ check(xvp.duration === 872 && xvp.m3u8 === "https://hls-cdn77.xvideos-cdn.com/signed/uuid/hls.m3u8", "xv: parseVideoPage durasi/master m3u8");
+ check(xvParseVariants("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nhls-360-a1.m3u8\n" +
+ "#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhls-1080-b2.m3u8\n#EXT-X-ENDLIST\n",
+ "https://hls-cdn77.xvideos-cdn.com/signed/uuid/hls.m3u8?sig=Q")
+ .map((v) => v.w + "x" + v.h).join(",") === "640x360,1920x1080", "xv: parseVariants master m3u8 -> RESOLUTION");
+ check(xvValidateTarget("ab12cd34ef5") === "https://www.xvideos.com/video.ab12cd34ef5/_", "xv: target kode polos");
+ check(xvValidateTarget("/video.ab12cd34ef5/sample") === "https://www.xvideos.com/video.ab12cd34ef5/sample", "xv: target path");
+ let xvBad = null; try { xvValidateTarget("../evil"); } catch (e) { xvBad = e; }
+ check(xvBad instanceof ArgError, "xv: target invalid ditolak");
+ const pv = [
+ { w: 1280, h: 720, uri: "A" }, { w: 1920, h: 1080, uri: "B" }, { w: 640, h: 360, uri: "C" }];
+ check(pickVariantByRes(pv, null).uri === "A", "pickVariantByRes default 720p");
+ check(pickVariantByRes(pv, "1080p").uri === "B", "pickVariantByRes 1080p");
+ check(pickVariantByRes(pv, "360p").uri === "C", "pickVariantByRes 360p");
+ check(pickVariantByRes(pv, "1280x720").uri === "A", "pickVariantByRes WxH eksak");
+ check(pickVariantByRes([], "720p") === null, "pickVariantByRes kosong -> null");
+ check(decodeEntities("A &lpar;Jay&comma; Vain&rpar;") === "A (Jay, Vain)", "decodeEntities named (lpar/comma/rpar)");
+ check(decodeEntities("x&#39;s &#x27;s") === "x's 's", "decodeEntities numeric/&#x;");
+ check(decodeEntities("&nonsense; ok") === "&nonsense; ok", "decodeEntities entity tak dikenal utuh");
+}
+
 const f1 = path.join(d, "a.txt"), f2 = path.join(d, "b.txt");
 fs.writeFileSync(f1, "1");
 fs.writeFileSync(f2, "lama");
@@ -4762,6 +5712,10 @@ commands:
  list [page] · search <q> · info <kode> · dl <kode> [-o DIR] [-w N] [-k]
  bi <sub> provider bokepi.tv (bokep Indo; unduh video FULL):
  list [page] · search <q> · info <slug> · dl <slug> [--res WxH] [-w N]
+ rt <sub> provider redtube.com (barat; unduh video FULL):
+ list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
+ xv <sub> provider xvideos.com (barat; unduh video FULL):
+ list [page] · search <q> · info <kode|path|url> · dl <kode|path|url> [--res WxH]
 
 flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
@@ -4803,6 +5757,11 @@ catatan:
  - js unduh video FULL via m3u8 VOD (jsubindo.xyz) + ffmpeg; tanpa DoH
  - bi unduh video FULL via embed vidara.to -> m3u8 multi-variant ->
    segment paralel -> ffmpeg (bokepi.tv); --res WxH pilih variant
+ - rt unduh video FULL via HLS RedTube (token fresh per halaman video;
+ variant 240p-1080p) -> segmen paralel -> ffmpeg lokal; --res WxH
+ - xv unduh video FULL via master m3u8 xvideos.com (250p-1080p) ->
+ segmen paralel -> ffmpeg lokal; --res WxH
+ - rt/xv fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal
  - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
@@ -4930,6 +5889,14 @@ break;
 }
 case "bi": {
 await cmdBi(pos, flags, dlOpts);
+break;
+}
+case "rt": {
+await cmdRt(pos, flags, dlOpts);
+break;
+}
+case "xv": {
+await cmdXv(pos, flags, dlOpts);
 break;
 }
 default: {
