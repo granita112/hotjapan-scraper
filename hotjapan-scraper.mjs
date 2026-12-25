@@ -7,11 +7,6 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 
-/**
- * undici dipakai hanya untuk ProxyAgent (opsional). Import dinamis agar
- * tidak jadi dependency wajib; tanpa proxy, fetch global Node yang dipake.
- * @type {Promise<{ProxyAgent: new (o: object) => unknown>} | null>}
- */
 let undiciMod = null;
 async function loadUndici() {
  if (undiciMod !== null) return undiciMod;
@@ -19,54 +14,12 @@ async function loadUndici() {
  return undiciMod;
 }
 
-/**
- * @typedef {Object} Item
- * @property {string} slug
- * @property {string} dur
- * @property {string} title
- *
- * @typedef {Object} Variant
- * @property {number} bw
- * @property {string} res
- * @property {string} [url]
- *
- * @typedef {Object} MediaInfo
- * @property {string} mediaUrl
- * @property {string[]} segs
- * @property {number} duration
- *
- * @typedef {Object} DlOpts
- * @property {string} [lang]
- * @property {string} [out]
- * @property {string} [res]
- * @property {string} [name]
- * @property {number} [workers]
- * @property {number} [maxWorkers]
- * @property {boolean} [fast]
- * @property {boolean} [resume]
- * @property {boolean} [keepTs]
- * @property {boolean} [quiet]
- * @property {boolean} [verbose]
- * @property {boolean} [json]
- * @property {boolean} [dryRun]
- * @property {string} [referer]
- *
- * @typedef {Object} ProgressSnapshot
- * @property {number} pct
- * @property {number} done
- * @property {number} total
- * @property {number} etaSec
- * @property {number} speedBps
- * @property {number} bytes
- */
 
 const VERSION = "2.10.11";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
 
-// Daftar mirror dapat dioverride lewat env HOTJAPAN_MIRRORS (koma-dipisah).
-// Default: konfigurasi bawaan. Untuk situs lain, set env ini.
 const MIRRORS = (process.env.HOTJAPAN_MIRRORS
  ? process.env.HOTJAPAN_MIRRORS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
  : ["missav.live", "missav123.com", "missav888.com", "missav01.com",
@@ -115,7 +68,6 @@ zh: "zh-CN,zh;q=0.9,en;q=0.8",
 };
 
 let RNG = Math.random;
-/** @param {number} seed */
 function seedRng(seed) {
 let s = (seed >>> 0) || 0x9e3779b9;
 RNG = () => {
@@ -129,58 +81,34 @@ let PENALTY = 1;
 const sleepJitter = (base) => sleep(base > 0 ? Math.floor(base + RNG() * base) : 0);
 const paceJitter = (base) => sleepJitter(base > 0 ? Math.floor(base * PENALTY) : 0);
 
-/**
- * Output terstruktur: prefix manusia (✓ ✗ · → !), mode quiet/verbose/json.
- */
 class Logger {
-/** @param {{quiet?:boolean, verbose?:boolean, json?:boolean}} cfg */
 constructor(cfg = {}) {
 this.quiet = !!cfg.quiet;
 this.verbose = !!cfg.verbose;
 this.json = !!cfg.json;
 }
-/** @param {string} msg */
 line(msg) {
 if (this.json) { console.error(msg); return; }
 if (this.quiet) return;
 console.log(msg);
 }
-/** @param {string} msg */
 info(msg) { if (!this.quiet && !this.json) console.log(msg); }
-/** @param {string} msg */
 ok(msg) { this.line(`✓ ${msg}`); }
-/** @param {string} msg */
 note(msg) { this.line(`· ${msg}`); }
-/** @param {string} msg */
 warn(msg) { this.line(`! ${msg}`); }
-/** @param {string} msg */
 action(msg) { if (this.quiet || this.json) return; console.log(`\n→ ${msg}`); }
-/** @param {string} msg */
 err(msg) { console.error(`✗ ${msg}`); }
-/** @param {string} msg */
 debug(msg) { if (this.verbose) console.error(`· ${msg}`); }
 }
 const LOG = new Logger({});
 
 class TtlCache {
 constructor() {
-/** @type {Map<string, {v: unknown, exp: number}>} */
 this.m = new Map();
 }
-/**
- * @template T
- * @param {string} k
- * @param {T} v
- * @param {number} [ttlMs=0]
- */
 set(k, v, ttlMs = 0) {
 this.m.set(k, { v, exp: ttlMs ? Date.now() + ttlMs : 0 });
 }
-/**
- * @template T
- * @param {string} k
- * @returns {T | undefined}
- */
 get(k) {
 const e = this.m.get(k);
 if (!e) return undefined;
@@ -192,18 +120,10 @@ delete(k) { this.m.delete(k); }
 clear() { this.m.clear(); }
 }
 
-/**
- * Jar cookie in-memory dengan domain matching, expiry, dan atribut Secure.
- */
 class CookieJar {
 constructor() {
-/** @type {Map<string, {name:string, value:string, domain:string, expires:number|null, secure:boolean}>} */
 this.m = new Map();
 }
-/**
- * @param {string} url
- * @param {string[]} lines
- */
 storeLines(url, lines) {
 const host = new URL(url).hostname.toLowerCase();
 for (const line of lines) {
@@ -226,10 +146,6 @@ if (maxAge !== null && maxAge <= 0) { this.m.delete(key); continue; }
 this.m.set(key, { name, value, domain, expires: maxAge !== null ? Date.now() + maxAge * 1000 : null, secure });
 }
 }
-/**
- * @param {string} url
- * @param {{getSetCookie?: () => string[], get?: (k: string) => string | null}} headers
- */
 store(url, headers) {
 let list = [];
 if (typeof headers.getSetCookie === "function") list = headers.getSetCookie();
@@ -239,10 +155,6 @@ if (raw) list = raw.split(/,(?=\s*[^;,=\s]+=)/);
 }
 this.storeLines(url, list);
 }
-/**
- * @param {string} url
- * @returns {string}
- */
 header(url) {
 const u = new URL(url);
 const host = u.hostname.toLowerCase();
@@ -254,7 +166,6 @@ if (host === c.domain || host.endsWith("." + c.domain)) out.push(`${c.name}=${c.
 }
 return out.join("; ");
 }
-/** @param {string} host */
 clearHost(host) {
 host = host.toLowerCase();
 for (const [key, c] of this.m)
@@ -275,11 +186,6 @@ for (let i = 0; i < 8 && next === PROFILE; i++) next = UA_POOL[rnd(0, UA_POOL.le
 PROFILE = next;
 }
 
-/**
- * Rotasi fingerprint HTTP yang lebih lengkap: selain UA, ikut rotasi
- * Accept-Encoding dan Accept-Language agar pola request tidak mirip bot.
- * Dipanggil otomatis saat rotateProfile.
- */
 const ENC_POOL = ["gzip, deflate, br", "gzip, deflate", "gzip"];
 const ENC_CUR = { v: ENC_POOL[0] };
 function rotateFingerprint() {
@@ -290,28 +196,13 @@ function acceptEncoding() {
 return ENC_CUR.v;
 }
 
-/**
- * Pool proxy (opsional). Mendukung http/https/socks5, rotasi round-robin
- * dengan health tracking + backoff, dan skip proxy yang sedang cooldown.
- * Credential tidak pernah ditulis ke output/manifest (hanya host:port).
- */
 class ProxyPool {
-/**
- * @param {string[]} urls daftar proxy (contoh "http://127.0.0.1:8080", "socks5://user:pass@host:1080")
- */
 constructor(urls) {
-/** @type {{url:string, fails:number, until:number, agentMirror:unknown, agentCdn:unknown}[]} */
 this.items = urls.map((u) => ({ url: u, fails: 0, until: 0, agentMirror: null, agentCdn: null }));
-/** @type {Promise<object|"no">|null} */
 this._undici = null;
 this._next = 0;
 }
 get size() { return this.items.length; }
-/**
- * Pilih proxy berikutnya yang tidak sedang cooldown; buat agent per-scope.
- * @param {"mirror"|"cdn"} [scope]
- * @returns {Promise<{agent:unknown, url:string}|null>}
- */
 async pick(scope = "mirror") {
 if (!this.items.length) return null;
 if (this._undici === null) this._undici = loadUndici();
@@ -328,7 +219,6 @@ if (!it[key]) it[key] = new mod.ProxyAgent({ uri: it.url });
 return { agent: it[key], url: it.url };
 }
 }
-// semua cooldown — ambil yang paling dekat habis
 this.items.sort((a, b) => a.until - b.until);
 const it = this.items[0];
 this._next = this.items.length > 1 ? 1 : 0;
@@ -336,10 +226,6 @@ const key = scope === "cdn" ? "agentCdn" : "agentMirror";
 if (!it[key]) it[key] = new mod.ProxyAgent({ uri: it.url });
 return { agent: it[key], url: it.url };
 }
-/**
- * @param {string} url
- * @param {boolean} ok
- */
 mark(url, ok) {
 const it = this.items.find((x) => x.url === url);
 if (!it) return;
@@ -347,7 +233,6 @@ if (ok) { it.fails = 0; it.until = 0; return; }
 it.fails++;
 it.until = Date.now() + Math.min(300000, 15000 * 2 ** (it.fails - 1));
 }
-/** @returns {string} ringkasan proxy tanpa credential */
 summary() {
 return this.items.map((x) => {
 try { const s = new URL(x.url); s.username = ""; s.password = ""; return s.host; } catch { return "proxy?"; }
@@ -363,19 +248,10 @@ it[k] = null;
 }
 }
 }
-/** @type {ProxyPool | null} */
 let PROXY = null;
 let HEADLESS_MODE = "auto";
 
-/**
- * Kesalahan dengan klasifikasi kode buat retry / fatal / exit.
- */
 class ScrapeError extends Error {
-/**
- * @param {string} message
- * @param {string} code E_ABORT|E_HTTP|E_NOTFOUND|E_GONE|E_NET|E_WRITE|E_MUX|E_URL|E_BLOCKED|E_DEP
- * @param {{status?: number, retryAfter?: number}} [d]
- */
 constructor(message, code, d = {}) {
 super(message);
 this.name = "ScrapeError";
@@ -384,10 +260,6 @@ if (d.status !== undefined) this.status = d.status;
 if (d.retryAfter !== undefined) this.retryAfter = d.retryAfter;
 }
 }
-/**
- * @param {number} status
- * @returns {string}
- */
 function classifyHttp(status) {
 if (status === 404 || status === 410) return "E_NOTFOUND";
 if (status === 403) return "E_HTTP";
@@ -420,10 +292,6 @@ if (!MIRRORS.includes(u.hostname.toLowerCase()))
 throw new ScrapeError(`host mirror tidak diizinkan: ${u.hostname}`, "E_URL");
 }
 
-/**
- * @param {string} name
- * @returns {string | null} path executable di PATH (cross-platform)
- */
 const EXE_CACHE = new Map();
 function findExe(name) {
 if (EXE_CACHE.has(name)) return EXE_CACHE.get(name);
@@ -449,21 +317,11 @@ FFMPEG_OK = !!exe && spawnSync(exe, ["-version"]).status === 0;
 return FFMPEG_OK;
 }
 
-/**
- * Rename atomik yang aman cross-platform (Windows menolak overwrite dst).
- * @param {string} src
- * @param {string} dst
- */
 function atomicRename(src, dst) {
 fs.rmSync(dst, { force: true });
 fs.renameSync(src, dst);
 }
 
-/**
- * @param {string} url
- * @param {{headers?: Record<string,string>, redirect?: "follow"|"error"|"manual", signal?: AbortSignal}} [opts]
- * @param {number} [timeoutMs]
- */
 async function req(url, opts = {}, timeoutMs = 20000) {
 assertAllowedTarget(url);
 const ctl = new AbortController();
@@ -476,7 +334,6 @@ else parent.addEventListener("abort", onAbort, { once: true });
 const timer = setTimeout(() => ctl.abort(), timeoutMs);
 const fopts = { ...opts, headers: { ...(opts.headers || {}) }, signal: ctl.signal };
 if (PROXY) {
-// proxy per scope: mirror & CDN dipisah biar cooldown tidak saling ganggu
 const h0 = new URL(url).hostname;
 const scope = CDN_HOSTS.some((d) => h0 === d || h0.endsWith("." + d)) ? "cdn" : "mirror";
 const picked = await PROXY.pick(scope);
@@ -484,13 +341,11 @@ if (picked) fopts.dispatcher = picked.agent;
 }
 try {
 const headers = fopts.headers;
-// fingerprint rotasi: Accept-Encoding ikut profil, biar tidak statis
 headers["Accept-Encoding"] = acceptEncoding();
 const ck = JAR.header(url);
 if (ck) headers.Cookie = ck;
 const res = await fetch(url, fopts);
 JAR.store(url, res.headers);
-// validasi content: deteksi challenge/captive portal halus di body CDN
 const h1 = new URL(url).hostname;
 const isCdn = CDN_HOSTS.some((d) => h1 === d || h1.endsWith("." + d));
 if (res.status === 200 && isCdn && (res.headers.get("content-type") || "").includes("text/html")) {
@@ -507,11 +362,6 @@ parent?.removeEventListener("abort", onAbort);
 }
 }
 
-/**
- * Validasi target sebelum fetch: mirror harus ada di daftar, CDN host whitelist
- * (proteksi SSRF terhadap playlist yang disuntik lewat HTML mirror).
- * @param {string} url
- */
 function assertAllowedTarget(url) {
 const u = new URL(url);
 const h = u.hostname.toLowerCase();
@@ -533,12 +383,6 @@ function retryAfterMs(res) {
 return parseRetryAfter(res.headers.get("retry-after"));
 }
 
-/**
- * @param {string} url
- * @param {"video"|"image"} [kind]
- * @param {number} [timeoutMs]
- * @returns {Promise<{ok:boolean, status:number, retryAfter:number, buffer:Buffer}>}
- */
 async function cdnGet(url, kind = "video", timeoutMs = 20000) {
 assertCdnUrl(url);
 const r = await req(url, { headers: cdnHeaders(kind) }, timeoutMs);
@@ -631,7 +475,6 @@ let STOP = false;
 let SIGINT_MODE = "exit";
 let CUR_CTL = null;
 let WARMUP = false;
-/** @type {import("node:child_process").ChildProcess | null} */
 let ACTIVE_FF = null;
 function abortNow() {
 if (SIGINT_MODE === "exit" || SIGINT_MODE === "prompt") process.exit(130);
@@ -650,14 +493,7 @@ const MIRROR_STATE = new TtlCache();
 let lastMirror = null;
 let LAST_SEARCH_URL = null;
 
-/**
- * Per-mirror intelligence: skor keberhasilan/kecepatan/blok yang dipersist
- * antar run ke file lokal (tidak termasuk secret). Mirror dengan skor buruk
- * diurutkan belakangan & diberi cooldown lebih lama. File di TMP_DIR, aman
- * dihapus kapan saja tanpa kehilangan data unduhan.
- */
 const MIRROR_SCORE_FILE = path.join(TMP_DIR, "mirror-score.json");
-/** @type {Map<string, {ok: number, fail: number, avgMs: number, lastBlock: number}>} */
 const MIRROR_SCORE = new Map();
 let MIRROR_SCORE_LOADED = false;
 function loadMirrorScore() {
@@ -675,10 +511,6 @@ fs.writeFileSync(MIRROR_SCORE_FILE + ".tmp", JSON.stringify(obj, null, 0));
 fs.renameSync(MIRROR_SCORE_FILE + ".tmp", MIRROR_SCORE_FILE);
 } catch { }
 }
-/**
- * @param {string} dom
- * @param {{ok?: boolean, ms?: number, blocked?: boolean}} r
- */
 function recordMirror(dom, r) {
 loadMirrorScore();
 const s = MIRROR_SCORE.get(dom) ?? { ok: 0, fail: 0, avgMs: 0, lastBlock: 0 };
@@ -694,14 +526,7 @@ MIRROR_SCORE.set(dom, s);
 saveMirrorScore();
 }
 
-// ── CF clearance cache (cf_clearance) ───────────────────────────
-// cf_clearance terikat (bound) ke IP egress + User-Agent yang nge-solve
-// challenge (bukan bearer token; riset: Cloudflare docs). Reusable cuma
-// kalau IP & UA tetap. Disimpan per-host ke disk: headless launch SEKALI
-// per TTL, bukan tiap challenge. IP berubah (NAT) => cache auto stale,
-// jalan lagi headless (self-heal).
 const CLEARANCE_FILE = path.join(TMP_DIR, "cf-clearance.json");
-/** @type {Map<string, {c: string, ua: string, exp: number}>} */
 const CLEARANCE = new Map();
 let CLEARANCE_LOADED = false;
 function loadClearance() {
@@ -720,7 +545,6 @@ fs.writeFileSync(CLEARANCE_FILE + ".tmp", JSON.stringify(obj, null, 0));
 fs.renameSync(CLEARANCE_FILE + ".tmp", CLEARANCE_FILE);
 } catch { }
 }
-/** Clearance valid utk host (belum exp); null kalau belum ada/expired. */
 function getClearance(host) {
 loadClearance();
 const v = CLEARANCE.get(host);
@@ -728,18 +552,15 @@ if (!v) return null;
 if (v.exp <= Date.now()) { CLEARANCE.delete(host); saveClearance(); return null; }
 return v;
 }
-/** Hapus clearance host (poisoned / mati). */
 function dropClearance(host) {
 if (CLEARANCE.delete(host.toLowerCase())) saveClearance();
 }
-/** Simpan clearance utk host; ttlMs = masa pakai (default 30m). */
 function setClearance(host, cookie, ua, ttlMs) {
 if (!cookie) return;
 loadClearance();
 CLEARANCE.set(host.toLowerCase(), { c: cookie, ua, exp: Date.now() + (ttlMs ?? 30 * 60 * 1000) });
 saveClearance();
 }
-/** TTL clearance dari expiry cookie cf_clearance di JAR (cap 6 jam, fallback 30m). */
 function clearanceTtlMs(host) {
 try {
 const c = JAR.m.get(`${host.toLowerCase()}|cf_clearance`);
@@ -747,19 +568,13 @@ if (c && c.expires && c.expires > Date.now()) return Math.min(c.expires - Date.n
 } catch { }
 return 30 * 60 * 1000;
 }
-/** @param {string} a @param {string} b @returns {number} */
 function mirrorScoreCmp(a, b) {
 const sa = MIRROR_SCORE.get(a), sb = MIRROR_SCORE.get(b);
 const score = (s) => (s ? s.ok * 2 - s.fail * 3 - (Date.now() - s.lastBlock < 1800000 ? 5 : 0) : 0);
 const ra = score(sa), rb = score(sb);
-if (ra !== rb) return rb - ra; // yang lebih baik dulu
-// tie-break: yang lebih cepat dulu
+if (ra !== rb) return rb - ra;
 return (sa?.avgMs ?? 99999) - (sb?.avgMs ?? 99999);
 }
-/**
- * Skor 0..1 (1 = sehat). Dipakai mirrorOrder baru.
- * @param {string} dom
- */
 function mirrorHealth(dom) {
 const s = MIRROR_SCORE.get(dom);
 if (!s || s.ok + s.fail === 0) return 0.5;
@@ -795,10 +610,8 @@ function mirrorOrder() {
 const now = Date.now();
 loadMirrorScore();
 const isReady = (m) => mirrorCooldown(m) <= now;
-// lastMirror yang masih ready tetap didahulukan (kontinuitas session)
 const first = lastMirror && isReady(lastMirror) ? [lastMirror] : [];
 const rest = MIRRORS.filter((m) => m !== lastMirror);
-// yang ready diurut berdasarkan skor (sehat & cepat dulu), lalu cooldown
 const ready = rest.filter(isReady).sort((a, b) => mirrorScoreCmp(a, b));
 const cooled = rest.filter((m) => !isReady(m)).sort((a, b) => mirrorCooldown(a) - mirrorCooldown(b));
 if (lastMirror && !first.length) cooled.push(lastMirror);
@@ -821,8 +634,6 @@ const r = await req(url, { headers: siteHeaders(lang, refUrl), redirect: "follow
 const elapsed = Date.now() - t0;
 try { assertMirrorUrl(r.url); } catch (e) { LOG.err(`${dom}: redirect ke host asing diblok (${e.message})`); markMirror(dom, 300000); recordMirror(dom, { fail: true, blocked: true }); continue; }
 if (r.status === 429) {
-// backoff 429: patuhi Retry-After penuh, minimum 60s, dan perbesar
-// cooldown global (PENALTY) lebih agresif; rotasi fingerprint utuh.
 const ra = retryAfterMs(r);
 const wait = Math.max(ra || 120000, 60000);
 markMirror(dom, wait);
@@ -835,7 +646,6 @@ LOG.err(`${dom}: rate-limit 429 (cooldown ${Math.round(wait / 1000)}s${ra ? `, p
 continue;
 }
 if (r.status === 403 || r.status === 451 || r.status === 503) {
-// 403/451 = blokir aktif → cooldown panjang (5 menit), 503 = overload (90s)
 const cd = r.status === 503 ? 90000 : 300000;
 markMirror(dom, cd);
 PENALTY = Math.min(5, PENALTY * 1.25);
@@ -848,8 +658,6 @@ continue;
 }
 if (r.status !== 200) { LOG.err(`${dom}: HTTP ${r.status}`); recordMirror(dom, { fail: true }); continue; }
 const text = await r.text();
-// deteksi challenge lebih spesifik: header cf-mitigated ATAU pattern body
-// (termasuk CF "Attention Required", Turnstile, dan captive portal)
 const isChal = r.headers.get("cf-mitigated") === "challenge"
 || looksChallenge(text)
 || /captive|portal|login\?next=|__cf_chl/i.test(text.slice(0, 4000));
@@ -861,18 +669,13 @@ JAR.clearHost(dom);
 PROXY?.mark(dom, false);
 recordMirror(dom, { fail: true, blocked: true });
 LOG.err(`${dom}: challenge (CF/JS) — coba proxy/fingerprint lain`);
-// anti-CF-challenge: (1) coba cf_clearance cache dulu (murah, tanpa
-// headless), (2) miss/gagal -> headless sekali, simpan clearance ke
-// cache, retry. cf_clearance bound ke IP+UA: header retry di-pin ke UA
-// yang nge-solve. Jalan pas beneran kena challenge doang (nol latency
-// jalur normal). Butuh puppeteer/playwright (opsional); gak ada => rotasi.
 if (HEADLESS_MODE !== "off") {
 const ce = getClearance(dom);
 if (ce) {
 LOG.note(`${dom}: coba cf_clearance cache`);
 JAR.storeLines(url, ce.c.split("; ").filter(Boolean));
 const hCache = siteHeaders(lang, refUrl);
-hCache["User-Agent"] = ce.ua; // binding: UA yang nge-solve cache-nya
+hCache["User-Agent"] = ce.ua;
 let cacheOk = false;
 try {
 const rc = await req(url, { headers: hCache, redirect: "follow" }, 15000);
@@ -886,7 +689,7 @@ recordMirror(dom, { ok: true });
 LOG.ok(`mirror: ${dom} (lolos via clearance cache)`);
 return tc;
 }
-cacheOk = true; // 200 tapi masih challenge = clearance mati/poisoned
+cacheOk = true;
 }
 } catch { }
 if (cacheOk) { dropClearance(dom); LOG.debug(`${dom}: clearance cache gak berlaku lagi, re-solve`); }
@@ -933,24 +736,17 @@ LOG.err(`${dom}: ${e.cause?.code || e.message}`);
 return null;
 }
 
-/**
- * Warm-up ringan sebelum request sensitif (playlist/segmen). Tujuannya
- * bikin pola akses tidak "loncat" langsung ke endpoint HLS — seperti
- * browser yang buka page dulu. Dipanggil di resolveMedia saat --warmup.
- * @param {string} [dom] domain mirror yang barusan sukses
- */
 async function warmup(dom) {
 if (!dom || !WARMUP) return;
 LOG.debug("warm-up: fetch asset ringan dulu...");
 try {
-// cover thumbnail kecil di d.surrit.com — aman, ringan, & valid
 const t0 = Date.now();
 const r = await req(`https://d.surrit.com/${dom || "warmup"}/cover-t.jpg`, { headers: cdnHeaders("image") }, 8000);
 if (r.status === 200) {
 const buf = Buffer.from(await r.arrayBuffer());
 LOG.debug(`warm-up: ok ${buf.length} B (${Date.now() - t0}ms)`);
 }
-} catch { /* warm-up gagal bukan fatal */ }
+} catch {  }
 await sleepJitter(400);
 }
 
@@ -973,26 +769,17 @@ return { title, cover, uploadDate, playlists };
 }
 
 class RetryPolicy {
-/**
- * @param {{maxAttempts?: number, baseMs?: number, capMs?: number, jitterMs?: number}} cfg
- */
 constructor(cfg = {}) {
 this.maxAttempts = cfg.maxAttempts ?? 6;
 this.baseMs = cfg.baseMs ?? 400;
 this.capMs = cfg.capMs ?? 8000;
 this.jitterMs = cfg.jitterMs ?? 300;
 }
-/**
- * @param {number} attempt 0-based
- * @param {number} [retryAfterMs]
- * @returns {number}
- */
 delayFor(attempt, retryAfterMs = 0) {
 const exp = Math.min(this.capMs, this.baseMs * 2 ** attempt);
 const jitter = Math.floor(RNG() * this.jitterMs);
 return Math.max(exp + jitter, retryAfterMs);
 }
-/** @param {number} attempt */
 canRetry(attempt) {
 return attempt + 1 < this.maxAttempts;
 }
@@ -1014,7 +801,6 @@ return text;
 }
 lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, classifyHttp(r.status), { status: r.status, retryAfter: retryAfterMs(r) });
 if (r.status === 403 || r.status === 429) {
-// 403/429 di playlist: backoff lebih konservatif + rotasi fingerprint utuh
 rotateFingerprint();
 const ra = retryAfterMs(r);
 if (ra) { LOG.debug(`m3u8 ${r.status}, patuh Retry-After ${Math.round(ra / 1000)}s`); await sleep(ra); continue; }
@@ -1074,8 +860,6 @@ else if (inline && !inline.startsWith("#")) segs.push(inline);
 }
 return { segs, duration };
 };
-// warm-up: akses asset ringan dulu sebelum playlist, biar pola tidak
-// terlihat bot (hanya saat --warmup / --stealth high)
 await warmup(lastMirror);
 let mediaUrl = variantUrl;
 let m = parse(await fetchM3u8(mediaUrl));
@@ -1087,10 +871,6 @@ m = parse(await fetchM3u8(mediaUrl));
 return { mediaUrl, segs: m.segs, duration: m.duration };
 }
 class Progress {
-/**
- * @param {number} total
- * @param {DlOpts} cfg
- */
 constructor(total, cfg = {}) {
 this.total = total;
 this.quiet = !!cfg.quiet;
@@ -1104,10 +884,8 @@ this.lastRender = 0;
 this.lastPct = -1;
 this.lastJsonAt = 0;
 this.finished = false;
-/** @type {number[]} */
 this.recent = [];
 }
-/** @returns {number} */
 eta() {
 if (this.completed >= this.total) return 0;
 if (this.recent.length >= 2) {
@@ -1118,7 +896,6 @@ return (per * (this.total - this.completed)) / 1000;
 const elapsed = Math.max((Date.now() - this.t0) / 1000, 0.001);
 return this.downloaded > 0 ? ((this.total - this.completed) * elapsed) / this.downloaded : 0;
 }
-/** @returns {string} */
 text() {
 const elapsed = Math.max((Date.now() - this.t0) / 1000, 0.001);
 const pct = this.total ? Math.min(100, Math.floor((this.completed / this.total) * 100)) : 100;
@@ -1126,7 +903,6 @@ const speed = this.bytes / elapsed;
 const filled = Math.round((pct / 100) * 24);
 return `[${"█".repeat(filled)}${"░".repeat(24 - filled)}] ${String(pct).padStart(3)}% ${this.completed}/${this.total} ${fmtBytes(speed)}/s ETA ${fmtTime(this.eta())} ${fmtBytes(this.bytes)}`;
 }
-/** @returns {ProgressSnapshot} */
 snapshot() {
 const elapsed = Math.max((Date.now() - this.t0) / 1000, 0.001);
 return {
@@ -1138,7 +914,6 @@ speedBps: Math.round(this.bytes / elapsed),
 bytes: this.bytes,
 };
 }
-/** @param {boolean} [force] */
 render(force = false) {
 if (this.json) {
 const now = Date.now();
@@ -1163,7 +938,6 @@ console.log(this.text());
 }
 start() { this.render(true); }
 skip() { this.completed++; }
-/** @param {number} n */
 add(n) {
 this.completed++;
 this.downloaded++;
@@ -1188,17 +962,12 @@ if (this.tty && !this.quiet) process.stdout.write("\n");
 
 class RetryQueue {
 constructor() {
-/** @type {{i:number, attempt:number, readyAt:number}[]} */
 this.q = [];
 }
 get length() { return this.q.length; }
-/**
- * @param {{i:number, attempt:number, delayMs:number}} j
- */
 push(j) {
 this.q.push({ i: j.i, attempt: j.attempt, readyAt: Date.now() + j.delayMs });
 }
-/** @returns {{i:number, attempt:number} | null} */
 popDue() {
 if (!this.q.length) return null;
 const now = Date.now();
@@ -1207,7 +976,6 @@ for (let k = 1; k < this.q.length; k++) if (this.q[k].readyAt < this.q[bi].ready
 if (this.q[bi].readyAt > now) return null;
 return this.q.splice(bi, 1)[0];
 }
-/** @returns {number} */
 waitMs() {
 if (!this.q.length) return 0;
 let min = Infinity;
@@ -1217,11 +985,6 @@ return Math.max(0, min - Date.now());
 }
 
 class AdaptiveLimiter {
-/**
- * @param {number} initial
- * @param {number} max
- * @param {{log?: (msg: string) => void}} [cfg]
- */
 constructor(initial, max, cfg = {}) {
 this.target = initial;
 this.max = Math.max(initial, max);
@@ -1231,10 +994,6 @@ this.lastWindowOk = 0;
 this.recentErrAt = 0;
 this.log = cfg.log ?? (() => { });
 }
-/**
- * @param {() => boolean} shouldStop
- * @returns {Promise<boolean>}
- */
 async acquire(shouldStop) {
 while (!shouldStop()) {
 if (this.running < this.target) { this.running++; return true; }
@@ -1245,10 +1004,6 @@ return false;
 release() { this.running--; }
 markErr() { this.recentErrAt = Date.now(); }
 markOk() { this.windowOk++; }
-/**
- * @param {() => boolean} isStalled
- * @param {() => boolean} isPaused
- */
 step(isStalled, isPaused) {
 if (isStalled()) return;
 const now = Date.now();
@@ -1293,10 +1048,6 @@ step();
 });
 }
 
-/**
- * @param {import("node:stream").Writable} stream
- * @param {Buffer} buf
- */
 function writePipe(stream, buf) {
 return new Promise((resolve, reject) => {
 if (!stream || stream.destroyed || stream.writableEnded) return reject(new ScrapeError("pipe ffmpeg tertutup", "E_MUX"));
@@ -1305,20 +1056,12 @@ stream.write(buf, (err) => err ? reject(new ScrapeError(`pipe ffmpeg: ${err.mess
 }
 
 class FfmpegMuxer {
-/**
- * @param {string} partPath
- * @param {string} mp4Tmp
- * @param {number} replayBytes
- */
 constructor(partPath, mp4Tmp, replayBytes) {
 this.partPath = partPath;
 this.mp4Tmp = mp4Tmp;
 this.replayBytes = replayBytes;
-/** @type {import("node:child_process").ChildProcess | null} */
 this.child = null;
-/** @type {Promise<{code:number|null, sig:string|null}> | null} */
 this.exit = null;
-/** @type {Error | null} */
 this.err = null;
 this.out = "";
 }
@@ -1354,12 +1097,10 @@ await writePipe(this.child.stdin, buf.subarray(0, n));
 try { fs.closeSync(rfd); } catch { }
 }
 }
-/** @param {Buffer} buf */
 async write(buf) {
 if (this.err) throw this.err;
 await writePipe(this.child.stdin, buf);
 }
-/** @returns {Promise<{code:number|null, sig:string|null}>} */
 async finalize() {
 if (!this.child) return { code: null, sig: null };
 try { this.child.stdin.end(); } catch { }
@@ -1374,31 +1115,17 @@ return this.exit ? await this.exit : null;
 }
 
 class SegmentCache {
-/**
- * @param {string} partPath
- * @param {string} manifestPath
- * @param {string} mediaUrl
- * @param {number} total
- * @param {boolean} resume
- */
 constructor(partPath, manifestPath, mediaUrl, total, resume) {
 this.partPath = partPath;
 this.manifestPath = manifestPath;
 this.mediaUrl = mediaUrl;
 this.total = total;
 this.resume = resume;
-/** @type {number} */
 this.written = 0;
-/** @type {number} */
 this.bytes = 0;
-/** @type {number} */
 this.fd = -1;
-/** @type {Promise<unknown>} */
 this.chain = Promise.resolve();
 }
-/**
- * @returns {{startIndex:number, startBytes:number}}
- */
 open() {
 let manifest = null;
 try { manifest = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")); } catch { }
@@ -1424,7 +1151,6 @@ return { startIndex, startBytes };
 saveNow() {
 fs.writeFileSync(this.manifestPath, JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes }));
 }
-/** @returns {Promise<void>} */
 saveThrottled() {
 const json = JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes });
 this.chain = this.chain.then(async () => {
@@ -1449,12 +1175,6 @@ this.removeManifest();
 }
 }
 
-/**
- * @param {MediaInfo} media
- * @param {string} outBase
- * @param {DlOpts} [opts]
- * @returns {Promise<string>}
- */
 async function downloadHls(media, outBase, opts = {}) {
 const { mediaUrl, segs } = media;
 const total = segs.length;
@@ -1478,7 +1198,6 @@ for (let i = 0; i < startIndex; i++) bar.skip();
 bar.start();
 
 let failed = null, writeError = null, draining = false, drainPromise = null;
-/** @type {Map<number, Buffer>} */
 const pending = new Map();
 let pendingBytes = 0, nextWrite = startIndex, lastSave = 0;
 
@@ -1580,8 +1299,6 @@ limiter.markErr();
 LOG.debug(`seg ${job.i} gagal: ${e.message}`);
 const st = e.status;
 if (st === 403 || st === 429) {
-// backoff 403/429 di segmen: konservatif — patuhi Retry-After penuh,
-// rotasi fingerprint utuh, dan perbesar pause global
 rotateFingerprint();
 const ra = e.retryAfter || 0;
 if (st === 429) {
@@ -1780,7 +1497,6 @@ return null;
 }
 
 let CHAFA_EXE;
-/** @returns {string | null} */
 function chafaExe() {
 if (CHAFA_EXE === undefined) {
 const exe = findExe("chafa");
@@ -1810,14 +1526,10 @@ try { fs.unlinkSync(tmp); } catch { }
 }
 }
 
-/** Letak gambar di kolom grid (j*colw dari anchor): kitty = float di cursor
- * (c=colw,d=gridH); chafa = capture + reflow baris (CR di buang, anchor ulang
- * kiri-turun per baris). Kalau chafa output-nya protokol kitty (terminal
- * supports), tulis apa adanya (float). Return tinggi baris terpakai. */
 async function placeGridImage(png, img, tag, width, height) {
 if (KITTY === null) KITTY = kittyGraphics() || await kittyProbe();
 if (KITTY && png) { emitKitty(png, true, width, height); return height; }
-if (!img) return 0; // png hilang & img mentah pun tak ada = tak bisa render
+if (!img) return 0;
 const chafa = chafaExe();
 if (!chafa) return 0;
 const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
@@ -1832,12 +1544,12 @@ c.on("error", () => res(""));
 });
 try { fs.unlinkSync(tmp); } catch { }
 const s2 = out.replace(/\r/g, "").replace(/\x1b\[\?25[lh]/g, "");
-if (s2.includes("\x1b_G")) { process.stdout.write(s2); return height; } // chafa pake protokol kitty
+if (s2.includes("\x1b_G")) { process.stdout.write(s2); return height; }
 const rows = s2.split("\n").map((r) => r.replace(/\x1b\[K/g, "")).filter((r, i, a) => !(r === "" && i === a.length - 1));
 if (!rows.length) return 0;
 let w = 0;
 for (let i = 0; i < rows.length; i++) {
-if (i > 0) process.stdout.write(`\x1b[${w}D\x1b[1B`); // anchor kiri + turun
+if (i > 0) process.stdout.write(`\x1b[${w}D\x1b[1B`);
 process.stdout.write(rows[i]);
 w = rows[i].replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*\x07/g, "").length;
 }
@@ -1850,7 +1562,6 @@ if (!img) return;
 await renderImageBuffer(img, slug);
 }
 
-/** Deteksi magic bytes gambar (JPEG/PNG/GIF/WebP). */
 function looksLikeImage(buf) {
 if (!buf || buf.length < 12) return false;
 if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
@@ -1859,7 +1570,6 @@ if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return true;
 return buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP";
 }
 
-/** Ambil gambar thumbnail (jpg/png/webp) dari URL; null kalau bukan gambar. */
 async function fetchThumbUrl(url, ref = null) {
 if (!url || !/^https?:\/\//i.test(String(url))) return null;
 const ctl = new AbortController();
@@ -1886,7 +1596,6 @@ CUR_CTL?.signal.removeEventListener("abort", onAbort);
 }
 }
 
-/** Render thumbnail URL ke terminal (kitty graphics / chafa), seperti missav. */
 async function renderThumbUrl(url, tag = "img", opts = {}) {
 if (!url || opts.json || LOG.json || opts.thumbs === false || opts.noThumbs) return false;
 if (!process.stdout.isTTY) return false;
@@ -1903,26 +1612,21 @@ await renderImageBuffer(img, String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32
 return true;
 }
 
-/** Mode interaktif: stdin+stdout TTY dan bukan --json. */
 function isInteractive(opts = {}) {
 return !opts.json && !LOG.json && !!process.stdin.isTTY && !!process.stdout.isTTY;
 }
 
-/** Normalisasi opsi kualitas jadi {value,label}. */
 function normalizeQualityOptions(options) {
 return (options || []).map((o) => typeof o === "string"
 ? { value: o, label: o }
 : { value: o?.value ?? "", label: o?.label ?? String(o?.value ?? "default") });
 }
 
-/** Opsi kualitas tunggal untuk provider tanpa variant (kb/js). */
 function singleQualityOptions(opts = {}) {
 const val = opts.res || "";
 return [{ value: val, label: val || "default (kualitas asli)" }];
 }
 
-/** Buat opsi resolusi dari variant m3u8 (wxh); opsi default (terdekat
- * current atau 720p) diletakkan pertama, sisanya urut resolusi terbesar. */
 function makeResOptions(variants, current = null) {
 const seen = new Set();
 const list = [];
@@ -1953,7 +1657,6 @@ if (best > 0) { const [x] = list.splice(best, 1); list.unshift(x); }
 return list.map((o) => ({ value: o.value, label: o.value }));
 }
 
-/** Prompt pilih kualitas/resolusi (opsi pertama = default). */
 async function pickQuality(options, label = "pilih kualitas download") {
 const list = normalizeQualityOptions(options);
 if (!list.length) return "";
@@ -1975,7 +1678,6 @@ LOG.err(`input tidak valid; masukkan angka 1-${list.length}`);
 } finally { rl.close(); }
 }
 
-/** Baris teks kartu list/search provider. */
 function providerCardLines(n, card) {
 const id = card.id || card.slug || card.code || "?";
 const meta = [card.meta, card.duration].filter(Boolean).join(" ");
@@ -1986,16 +1688,12 @@ lines.push(`  thumb: ${card.thumb || "-"}`);
 return lines;
 }
 
-/** Cetak kartu list/search + thumbnail (mode interaktif). */
 async function printProviderCard(n, card, opts = {}) {
 if (opts.json || LOG.json) return;
 for (const line of providerCardLines(n, card)) console.log(line);
 await renderThumbUrl(card.thumb, card.id || card.slug || card.code || "img", opts);
 }
 
-/** Loop pilih nomor (single/batch) -> pilih kualitas -> unduh.
- * Ctrl+C saat scan masuk ke prompt; Ctrl+C saat unduh kembali ke prompt;
- * kosong = keluar. */
 async function providerInteractiveLoop(items, opts, cfg = {}) {
 if (!isInteractive(opts) || !items.length) return;
 while (true) {
@@ -2034,10 +1732,6 @@ STOP = false;
 }
 
 let CONV_SEQ = 0;
-/** JPEG->PNG via ffmpeg (async, bisa dipanggil paralel). Reuse cache
- * hasFfmpeg(); nama temp unik per-panggilan (aman paralel); width>0 =
- * downscale ke lebar px (tinggi auto, aspect dijaga) -> payload kitty
- * jauh lebih kecil. null kalau ffmpeg tak ada / gagal. */
 async function jpegToPng(jpg, tag, width = 0) {
 if (!hasFfmpeg()) return null;
 const exe = findExe("ffmpeg");
@@ -2063,9 +1757,6 @@ return png;
 
 function emitKitty(png, quiet = true, width = 48, height = null) {
 const b64 = png.toString("base64"), CH = 4096, n = Math.ceil(b64.length / CH);
-// c=lebar (kolom), r=tinggi (baris) — key kitty yang valid (d= itu salah).
-// Keduanya ada = letterbox tanpa distorsi. C=1: cursor diam di tempat
-// (penempatan grid yang ngatur posisi, bukan kitty).
 const dims = `c=${width}${height ? `,r=${height},C=1` : ""}`;
 for (let i = 0; i < n; i++) {
 const m = i === n - 1 ? 0 : 1;
@@ -2130,14 +1821,6 @@ const CARD_RE = (lang) => new RegExp(
 
 let DELAY_MS = 2000;
 
-/**
- * @param {string} query
- * @param {string} lang
- * @param {number} maxPages
- * @param {boolean} [thumbs]
- * @param {DlOpts} [opts]
- * @returns {Promise<Item[]>}
- */
 async function searchCollect(query, lang, maxPages, thumbs = true, opts = {}) {
 const q = encodeURIComponent(query);
 let page = 1;
@@ -2175,11 +1858,6 @@ await paceJitter(DELAY_MS);
 return items;
 }
 
-/**
- * @param {string} ans
- * @param {number} max
- * @returns {number[] | null}
- */
 function parsePick(ans, max) {
 const nums = [];
 for (const part of ans.split(/[\s,]+/).filter(Boolean)) {
@@ -2212,11 +1890,6 @@ LOG.err(`input tidak valid; masukkan angka 1-${max} (contoh: 2 atau 1,3,5 atau 1
 } finally { rl.close(); }
 }
 
-/**
- * @param {string} slug
- * @param {DlOpts} opts
- * @returns {Promise<string>}
- */
 async function downloadOne(slug, opts) {
 if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
 const html = await findMirror(slug, opts.lang ?? "en", opts.referer ?? null);
@@ -2310,12 +1983,6 @@ STOP = false;
 }
 }
 
-// ── provider kingbokep.tv (bokep Indo; unduh video FULL via HLS/m3u8) ──
-// Semua site bokep Indo kena DNS-sinkhole lokal (internetpositif.ioh.co.id),
-// jadi semua request lewat DoH (Cloudflare/DNS-Google) + node:https langsung
-// ke IP hasil resolusi, pakai header Host. Tidak butuh headless/puppeteer.
-// Alur unduh: halaman /view/<slug>/ punya JSON-LD VideoObject berisi m3u8 (VOD)
-// -> segment .ts diunduh paralel -> ffmpeg concat -> .mp4 valid.
 
 const KB_HOST = "kingbokep.tv";
 
@@ -2336,10 +2003,6 @@ async function kbDohResolve(host, { refresh = false } = {}) {
  return [];
 }
 
-/**
- * Fetch via DoH + node:https langsung ke IP (bypass DNS sinkhole lokal).
- * Retry dengan re-resolve + rotasi IP. Redirect di-follow manual.
- */
 async function kbFetch(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, retries = 5, binary = false } = {}) {
  let target = url, lastErr;
  for (let attempt = 0; attempt < retries; attempt++) {
@@ -2370,7 +2033,6 @@ async function kbFetch(url, { method = "GET", headers = {}, ref, timeoutMs = 300
  throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 
-/** Ekstrak metadata dari JSON-LD VideoObject di halaman video. */
 function kbParseVideoObject(html) {
  let vo = null;
  const blocks = html.match(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi) || [];
@@ -2398,7 +2060,6 @@ function kbParseVideoObject(html) {
  };
 }
 
-/** Parse kartu video <li class="video-card"> dari halaman listing/search/kategori. */
 function kbParseCards(html) {
  const items = [], seen = new Set();
  const blocks = html.match(/<li class="video-card">[\s\S]*?(?=<li class="video-card">|<\/ul>)/g) || [];
@@ -2423,7 +2084,6 @@ function kbParseCards(html) {
  return items;
 }
 
-/** Format durasi ISO 8601 (PT3M59S / PT1H2M3S) jadi mm:ss / h:mm:ss. */
 function kbFmtDur(iso) {
  if (!iso) return "";
  const m = String(iso).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/);
@@ -2436,7 +2096,6 @@ function kbFmtDur(iso) {
  return h ? `${h}:${mm}` : mm;
 }
 
-/** Ambil metadata video (VideoObject) dari halaman /view/<slug>/. */
 async function kbVideo(slug, ref) {
  const u = `https://${KB_HOST}/view/${slug}/`;
  const r = await kbFetch(u, { ref: ref || `https://${KB_HOST}/` });
@@ -2447,7 +2106,6 @@ async function kbVideo(slug, ref) {
  return { slug, ...vo, pageUrl: u };
 }
 
-/** Validasi hasil unduhan memang file video, bukan jebakan (GIF/HTML/m3u8). */
 function kbValidateVideoFile(filePath, opts = {}) {
  const minBytes = opts.minBytes ?? 64_000;
  const st = fs.statSync(filePath);
@@ -2463,7 +2121,6 @@ function kbValidateVideoFile(filePath, opts = {}) {
  return true;
 }
 
-/** Unduh VOD m3u8: segment paralel -> ffmpeg concat -> .mp4 valid. */
 async function kbDownloadHls(m3u8Url, outBase, opts = {}) {
  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; m3u8 butuh ffmpeg", "E_DEP");
  const ref = `https://${KB_HOST}/`;
@@ -2566,7 +2223,7 @@ async function cmdKbList(startPage, maxPages, opts) {
  const drawn = p - startPage + 1;
  let fresh = 0;
  if (maxPages > 0 && drawn > maxPages) break;
- if (maxPages === 0 && drawn > 100) break; // batas aman
+ if (maxPages === 0 && drawn > 100) break;
  let r;
  try { r = await kbFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
  if (STOP) break;
@@ -2586,7 +2243,7 @@ async function cmdKbList(startPage, maxPages, opts) {
  pages++;
  if (STOP) break;
  const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
- if (cards.length < 24 || atCap || (p > startPage && fresh === 0)) break; // halaman pendek / stagnan / cap
+ if (cards.length < 24 || atCap || (p > startPage && fresh === 0)) break;
  await new Promise((x) => setTimeout(x, DELAY_MS));
  }
  } finally { CUR_CTL = null; }
@@ -2641,7 +2298,7 @@ async function cmdKbSearch(query, maxPages, opts, startPage = 1) {
  }
  pages = p;
  if (STOP) break;
- if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+ if (!cards.length || (p > startPage && fresh === 0)) break;
  const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
  if (cards.length < 24 || atCap || fresh === 0) break;
  await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -2711,7 +2368,6 @@ async function cmdKbDl(slugs, opts) {
  }
 }
 
-/** Dispatcher `kb <subcommand>`. */
 async function cmdKb(pos, flags, opts) {
  const sub = pos[0];
  const rest = pos.slice(1);
@@ -2753,19 +2409,10 @@ async function cmdKb(pos, flags, opts) {
 }
 
 
-// ── provider xhamster.com (JAV/global; unduh video FULL via multi-variant m3u8) ──
-// XHamster tidak kena DNS-sinkhole lokal, jadi fetch langsung via node:https
-// (header browser normal; Cloudflare tanpa challenge). Halaman video punya
-// konfigurasi JSON "sources": mp4 per kualitas + master m3u8 multi-variant
-// (144p–2160p, AV1+AAC) di video-nss.xhcdn.com. Endpoint /movies/<id>/download/
-// dikunci CF (403), tapi master m3u8 CDN-nya terbuka -> ffmpeg unduh langsung.
-// Alur unduh: halaman video -> master m3u8 -> pilih variant per resolusi ->
-// ffmpeg -i <variant> -> .mp4 (ffmpeg mengambil segmen sendiri).
 
 const XH_HOST = "xhamster.com";
 const XH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
-/** Fetch via node:https dengan header browser + follow redirect 3xx manual. */
 async function xhFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5 } = {}) {
 const u = new URL(url);
 const mod = await import("node:https");
@@ -2791,7 +2438,6 @@ req.end();
 });
 }
 
-/** xhFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
 async function xhFetch(url, opts = {}) {
 const retries = opts.retries ?? 3;
 let lastErr;
@@ -2808,12 +2454,8 @@ if (lastErr instanceof ScrapeError) throw lastErr;
 throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 
-/** Parse kartu video <a class="video-thumb__image-container" href="..."> dari
-* halaman listing/search/kategori. Dedup by id xh (awalan -xh... di slug). */
 function xhParseCards(html) {
 const items = [], seen = new Set();
-// Xhamster hanya merender <img> untuk beberapa kartu pertama (sisanya skeleton
-// lazy-load), jadi ambil title/thumb untuk semua video dari JSON tertanam.
 const embedded = new Map();
 const jre = /"duration":(\d+),"created":\d+,"title":"((?:[^"\\]|\\.)*)","thumbId":\d+,"videoType":"video","pageURL":"(https:\/\/xhamster\.com\/videos\/[^"]+)","thumbURL":"([^"]*)","imageURL":"([^"]*)"/g;
 let jm;
@@ -2868,7 +2510,6 @@ items.push({ id, slug, title: meta.title || null, url, thumb: meta.thumb || null
 return items;
 }
 
-/** Ekstrak metadata + master m3u8 dari HTML halaman video. */
 function xhParseVideoPage(html, pageUrl) {
 const pathSeg = (pageUrl.match(/\/videos\/([^/?#]+)/) || [])[1] || "";
 const idM = pathSeg.match(/(xh[A-Za-z0-9]+)$/i);
@@ -2882,7 +2523,6 @@ const m3u8Master = m3u8Raw ? decodeEntities(m3u8Raw) : null;
 return { id, slug: pathSeg, title: decodeEntities(title).trim(), thumb, duration, m3u8: m3u8Master, pageUrl };
 }
 
-/** Ambil metadata video. Target: id polos (xh...), slug penuh, atau URL. */
 async function xhVideo(target, ref) {
 const u = target.startsWith("http") ? target : `https://${XH_HOST}/videos/${target}`;
 const r = await xhFetch(u, { ref: `https://${XH_HOST}/` });
@@ -2893,7 +2533,6 @@ if (!v.m3u8) throw new ScrapeError("m3u8 tak ditemukan di halaman video", "E_PAR
 return v;
 }
 
-/** Validasi target info/dl: id polos / slug penuh / URL -> URL absolut. */
 function xhValidateTarget(t) {
 const s = String(t).trim();
 if (/^https:\/\/xhamster\.com\/videos\/[a-z0-9-]+-xh[a-z0-9]+/i.test(s)) return s;
@@ -2902,7 +2541,6 @@ if (/^[a-z0-9][a-z0-9-]*-xh[a-z0-9]+$/i.test(s)) return `https://${XH_HOST}/vide
 throw new ArgError(`target xh harus id (xh...), slug penuh, atau URL: "${s}"`);
 }
 
-/** Format durasi detik -> mm:ss / h:mm:ss. */
 function xhFmtDur(sec) {
 if (sec === null || sec === undefined || Number.isNaN(sec)) return "";
 sec = Math.round(Number(sec));
@@ -2910,9 +2548,6 @@ const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 6
 return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 }
 
-/** Pilih variant m3u8 terdekat dengan resolusi target (default 720p).
-* res bisa "1280x720" (format --res) atau "720p". */
-/** Parse master m3u8 xh -> daftar variant {w,h,uri}. */
 function xhParseVariants(body, masterUrl) {
 const lines = String(body || "").split(/\r?\n/).map((l) => l.trim());
 const variants = [];
@@ -2931,8 +2566,6 @@ uri: new URL(uri, masterUrl).toString(),
 return variants;
 }
 
-/** Pilih variant m3u8 terdekat dengan resolusi target (default 720p).
-* res bisa "1280x720" (format --res) atau "720p". */
 async function xhPickVariant(masterUrl, res) {
 let height = 720;
 if (res) {
@@ -2949,7 +2582,6 @@ const best = variants[0];
 return { variantUrl: best.uri, h: best.h, isMaster: false };
 }
 
-/** Fallback daftar variant dari parameter multi=<w>x<h>:...: di URL master xh. */
 function xhVariantsFromMasterUrl(masterUrl) {
 const m = String(masterUrl || "").match(/multi=([^&/]+)/i);
 if (!m) return [];
@@ -2966,7 +2598,6 @@ out.push({ w: parseInt(rm[1], 10), h: parseInt(rm[2], 10), uri: null });
 return out;
 }
 
-/** Opsi resolusi xh dari master m3u8 (fallback: multi= di URL / opsi tunggal). */
 async function xhQualityOptions(masterUrl, current) {
 try {
 const r = await xhFetch(masterUrl, { ref: `https://${XH_HOST}/` });
@@ -2980,8 +2611,6 @@ if (fallback.length) return makeResOptions(fallback, current);
 return singleQualityOptions({ res: current });
 }
 
-/** Unduh video full via ffmpeg langsung dari m3u8 (ffmpeg ambil segmen).
-* Butuh ffmpeg; output .mp4 divalidasi (bukan HTML/jebakan). */
 async function xhDownloadHls(video, outBase, opts = {}) {
 if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh xh butuh ffmpeg", "E_DEP");
 const pick = await xhPickVariant(video.m3u8, opts.res);
@@ -3052,7 +2681,7 @@ for (let p = startPage; ; p++) {
 if (STOP) break;
 const drawn = p - startPage + 1;
 if (maxPages > 0 && drawn > maxPages) break;
-if (maxPages === 0 && drawn > 100) break; // batas aman
+if (maxPages === 0 && drawn > 100) break;
 let r;
 try { r = await xhFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
 if (STOP) break;
@@ -3129,7 +2758,7 @@ if (interactive) await printProviderCard(items.length, c, opts);
 }
 pages = p;
 if (STOP) break;
-if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+if (!cards.length || (p > startPage && fresh === 0)) break;
 const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
 if (atCap || (p > startPage && fresh === 0)) break;
 await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -3196,7 +2825,6 @@ LOG.ok(`simpan: ${out}`);
 }
 }
 
-/** Dispatcher `xh <subcommand>`. */
 async function cmdXh(pos, flags, opts) {
 const sub = pos[0];
 const rest = pos.slice(1);
@@ -3237,19 +2865,10 @@ process.exitCode = 2;
 }
 
 
-// ── provider jsubindo.xyz (JAV Sub Indo; unduh video FULL via m3u8) ──
-// jsubindo.xyz tidak kena DNS-sinkhole lokal, jadi fetch langsung node:https
-// dengan header browser normal. Daftar video ada di beranda (berpaginasi
-// /page/N) dan pencarian /search.php?s=<q>; tiap kartu berupa
-// <a class="card" href="/embed/<code>">. Halaman embed berisi
-// <title>... Sub Indo</title> dan `var src = "\/s\/<epoch>\/<hash>\/<code>\/index.m3u8"`
-// (URL bertanda tangan; selalu ambil ulang dari halaman embed).
-// Alur unduh: embed -> m3u8 VOD -> ffmpeg -> .mp4 valid.
 
 const JS_HOST = "jsubindo.xyz";
 const JS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
-/** Fetch via node:https dengan header browser + follow redirect 3xx manual. */
 async function jsFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
   const u = new URL(url);
   const mod = await import("node:https");
@@ -3278,7 +2897,6 @@ async function jsFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5, bina
   });
 }
 
-/** jsFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
 async function jsFetch(url, opts = {}) {
   const retries = opts.retries ?? 3;
   let lastErr;
@@ -3295,7 +2913,6 @@ async function jsFetch(url, opts = {}) {
   throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 
-/** Parse kartu <a class="card" href="/embed/<code>"> dari listing/search. */
 function jsParseCards(html) {
   const items = [], seen = new Set();
   const re = /<a class="card" href="\/embed\/([a-z0-9]+)">([\s\S]*?)<\/a>/g;
@@ -3313,7 +2930,6 @@ function jsParseCards(html) {
   return items;
 }
 
-/** Ekstrak judul + URL m3u8 dari halaman /embed/<code>. */
 function jsParseEmbed(html) {
   const title = decodeEntities((html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "").replace(/\s+/g, " ").trim();
   const m = html.match(/var\s+src\s*=\s*"([^"]+)"/);
@@ -3322,7 +2938,6 @@ function jsParseEmbed(html) {
   return { title, m3u8: m3u8 || null };
 }
 
-/** Validasi target js: kode embed atau URL /embed/<code> -> URL absolut. */
 function jsValidateTarget(t) {
   const s = String(t).trim();
   if (/^https:\/\/jsubindo\.xyz\/embed\/[a-z0-9]+\/?$/i.test(s)) return s.replace(/\/$/, "");
@@ -3330,7 +2945,6 @@ function jsValidateTarget(t) {
   throw new ArgError(`target js harus kode embed atau URL /embed/<kode>: "${s}"`);
 }
 
-/** Hitung durasi (detik) + jumlah segmen dari playlist m3u8 (media atau master). */
 async function jsPlaylistInfo(m3u8Url, ref) {
   let plUrl = m3u8Url;
   let pl = (await jsFetch(plUrl, { ref })).body;
@@ -3347,13 +2961,11 @@ async function jsPlaylistInfo(m3u8Url, ref) {
   return { playlistUrl: plUrl, playlist: pl, segments: segs, duration: segs ? Math.round(dur) : null };
 }
 
-/** Ambil kode JAV dari judul embed (mis. "HTMS-043 Sub Indo" -> "HTMS-043"). */
 function jsTitleCode(title) {
   const m = /([A-Za-z0-9]+-\d+)/.exec(String(title || ""));
   return m ? m[1] : null;
 }
 
-/** Cari thumbnail untuk kode js lewat pencarian kode JAV. */
 async function jsFindThumb(title, code) {
   const q = jsTitleCode(title);
   if (!q) return null;
@@ -3365,7 +2977,6 @@ async function jsFindThumb(title, code) {
   } catch { return null; }
 }
 
-/** Ambil metadata video dari halaman /embed/<code>. */
 async function jsVideo(target) {
   const u = jsValidateTarget(target);
   const r = await jsFetch(u, { ref: `https://${JS_HOST}/` });
@@ -3379,8 +2990,6 @@ async function jsVideo(target) {
   return { code, title: e.title, thumb, m3u8: e.m3u8, playlistUrl: pl.playlistUrl, playlist: pl.playlist, segments: pl.segments, duration: pl.duration, pageUrl: u };
 }
 
-/** Unduh video full: m3u8 VOD -> segmen .ts paralel -> ffmpeg concat ->
- * .mp4 valid. Butuh ffmpeg. */
 async function jsDownloadHls(video, outBase, opts = {}) {
   if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh js butuh ffmpeg", "E_DEP");
   const ref = video.pageUrl;
@@ -3469,7 +3078,7 @@ async function cmdJsList(startPage, maxPages, opts) {
       if (STOP) break;
       const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
-      if (maxPages === 0 && drawn > 100) break; // batas aman
+      if (maxPages === 0 && drawn > 100) break;
       let r;
       try { r = await jsFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
       if (STOP) break;
@@ -3489,7 +3098,7 @@ async function cmdJsList(startPage, maxPages, opts) {
       pages++;
       if (STOP) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
-      if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break; // halaman terakhir lebih pendek / berulang / cap
+      if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
     }
   } finally { CUR_CTL = null; }
@@ -3543,7 +3152,7 @@ async function cmdJsSearch(query, maxPages, opts, startPage = 1) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+      if (!cards.length || (p > startPage && fresh === 0)) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -3606,7 +3215,6 @@ async function cmdJsDl(targets, opts) {
   }
 }
 
-/** Dispatcher `js <subcommand>`. */
 async function cmdJs(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
@@ -3648,20 +3256,10 @@ async function cmdJs(pos, flags, opts) {
 }
 
 
-// ── provider bokepi.tv (bokep Indo; unduh video FULL via embed vidara.to) ──
-// bokepi.tv (WordPress) tidak kena DNS-sinkhole lokal -> fetch langsung
-// node:https. Listing: beranda + /page/N, kategori /videos/<cat>/ (+ /page/N/),
-// search /?s=<q> (+ /page/N/?s=<q>). Halaman video berisi
-// <meta itemprop="duration"> dan <iframe src="https://vidara.to/e/<code>">.
-// Resolve video: POST https://vidara.to/api/stream {filecode,device:"web",codecs:[]}
-// -> JSON streaming_url (master m3u8 multi-variant 480x854/720x1280).
-// Segmen HLS dinamai .woff tapi isinya MPEG-TS -> unduh paralel -> ffmpeg concat
-// -> .mp4 valid. Embed host lain (ystream.id dkk) ditolak dengan pesan jelas.
 
 const BI_HOST = "www.bokepi.tv";
 const BI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
-/** Fetch via node:https (GET/POST, binary opsional) + follow redirect manual. */
 async function biFetchOnce(url, { method = "GET", headers = {}, body = null, ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
   const u = new URL(url);
   const mod = await import("node:https");
@@ -3695,7 +3293,6 @@ async function biFetchOnce(url, { method = "GET", headers = {}, body = null, ref
   });
 }
 
-/** biFetch dengan retry untuk error transient (timeout / 429 / 5xx). */
 async function biFetch(url, opts = {}) {
   const retries = opts.retries ?? 3;
   let lastErr;
@@ -3712,7 +3309,6 @@ async function biFetch(url, opts = {}) {
   throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 
-/** Parse kartu <article class="thumb-block ..."> dari listing/search. */
 function biParseCards(html) {
   const items = [], seen = new Set();
   const re = /<article[^>]*class="[^"]*thumb-block[^"]*"[^>]*>([\s\S]*?)<\/article>/g;
@@ -3733,7 +3329,6 @@ function biParseCards(html) {
   return items;
 }
 
-/** Parse durasi ISO 8601 (P0DT0H17M22S / PT3M59S) jadi detik. */
 function biIsoDurSec(iso) {
   if (!iso) return null;
   const m = String(iso).match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
@@ -3742,7 +3337,6 @@ function biIsoDurSec(iso) {
   return sec > 0 ? Math.round(sec) : null;
 }
 
-/** Parse halaman video bokepi.tv: metadata + iframe embed (vidara.to). */
 function biParseVideoPage(html, pageUrl) {
   const ogTitle = (html.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1];
   const rawTitle = ogTitle || (html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
@@ -3755,7 +3349,6 @@ function biParseVideoPage(html, pageUrl) {
   return { title, thumb, durationIso, durationSec: biIsoDurSec(durationIso), embedUrl, vidaraCode };
 }
 
-/** Validasi target bi: slug atau URL bokepi.tv -> URL halaman absolut. */
 function biValidateTarget(t) {
   const s = String(t).trim();
   if (/^https:\/\/www\.bokepi\.tv\/[a-z0-9-]+\/?$/i.test(s)) return s.replace(/\/$/, "") + "/";
@@ -3763,13 +3356,10 @@ function biValidateTarget(t) {
   throw new ArgError(`target bi harus slug atau URL bokepi.tv: "${s}"`);
 }
 
-/** Ambil slug dari target bi (slug / URL). */
 function biSlugOf(target) {
   return new URL(biValidateTarget(target)).pathname.replace(/^\/+|\/+$/g, "");
 }
 
-/** Pilih variant m3u8 paling dekat dengan --res (default 720p).
- * res bisa "480x854" (format --res) atau "720p"; dibandingkan by luas piksel. */
 function biPickBestVariant(variants, res) {
   if (!variants || !variants.length) return null;
   let target = 1280 * 720;
@@ -3786,7 +3376,6 @@ function biPickBestVariant(variants, res) {
   return scored[0];
 }
 
-/** Resolve embed vidara.to -> master m3u8 via POST /api/stream. */
 async function biResolveVidara(code) {
   const payload = JSON.stringify({ filecode: code, device: "web", codecs: [] });
   const r = await biFetch("https://vidara.to/api/stream", {
@@ -3801,7 +3390,6 @@ async function biResolveVidara(code) {
   return { code, embedUrl: `https://vidara.to/e/${code}`, m3u8: j.streaming_url, title: j.title || "", thumb: j.thumbnail || null };
 }
 
-/** Ambil metadata video bokepi.tv + resolve master m3u8. */
 async function biVideo(target) {
   const u = biValidateTarget(target);
   const r = await biFetch(u, { ref: `https://${BI_HOST}/` });
@@ -3821,8 +3409,6 @@ async function biVideo(target) {
   };
 }
 
-/** Pilih variant m3u8 di master vidara + ambil playlist segmennya. */
-/** Parse master m3u8 vidara -> daftar variant {w,h,uri}. */
 function biParseVariants(body, masterUrl) {
   const lines = String(body || "").split(/\r?\n/).map((l) => l.trim());
   const variants = [];
@@ -3837,7 +3423,6 @@ function biParseVariants(body, masterUrl) {
   return variants;
 }
 
-/** Opsi resolusi bi dari master m3u8 (fallback: opsi tunggal). */
 async function biQualityOptions(masterUrl, current) {
   try {
     const r = await biFetch(masterUrl, { ref: "https://vidara.to/" });
@@ -3846,7 +3431,6 @@ async function biQualityOptions(masterUrl, current) {
   } catch { return singleQualityOptions({ res: current }); }
 }
 
-/** Pilih variant m3u8 di master vidara + ambil playlist segmennya. */
 async function biPickVariant(masterUrl, res) {
   const ref = "https://vidara.to/";
   const r = await biFetch(masterUrl, { ref });
@@ -3859,8 +3443,6 @@ async function biPickVariant(masterUrl, res) {
   return { variantUrl: best.uri, label: best.w && best.h ? `${best.w}x${best.h}` : "variant", playlist: vr.body };
 }
 
-/** Unduh video full: variant m3u8 -> segmen (.woff/MPEG-TS) paralel ->
- * ffmpeg concat -> .mp4 valid. Butuh ffmpeg. */
 async function biDownloadHls(video, outBase, opts = {}) {
   if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh bi butuh ffmpeg", "E_DEP");
   const pick = await biPickVariant(video.m3u8, opts.res);
@@ -3956,7 +3538,7 @@ async function cmdBiList(startPage, maxPages, opts) {
       if (STOP) break;
       const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
-      if (maxPages === 0 && drawn > 100) break; // batas aman
+      if (maxPages === 0 && drawn > 100) break;
       let r;
       try { r = await biFetch(pageUrl(p), { ref: base }); } catch (e) { if (STOP) break; throw e; }
       if (STOP) break;
@@ -3976,7 +3558,7 @@ async function cmdBiList(startPage, maxPages, opts) {
       pages++;
       if (STOP) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
-      if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break; // halaman terakhir lebih pendek / berulang / cap
+      if (atCap || cards.length < 10 || (p > startPage && fresh === 0)) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
     }
   } finally { CUR_CTL = null; }
@@ -4037,7 +3619,7 @@ async function cmdBiSearch(query, maxPages, opts, startPage = 1) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+      if (!cards.length || (p > startPage && fresh === 0)) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -4107,7 +3689,6 @@ async function cmdBiDl(targets, opts) {
   }
 }
 
-/** Dispatcher `bi <subcommand>`. */
 async function cmdBi(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
@@ -4149,20 +3730,9 @@ async function cmdBi(pos, flags, opts) {
 }
 
 
-// ── provider barat: redtube.com (rt) & xvideos.com (xv) ──
-// Kedua situs tidak butuh login untuk playlist HLS. RedTube: halaman video
-// berisi mediaDefinition HLS bertoken (base64, kadaluarsa) -> /media/hls?s=...
-// -> JSON daftar master m3u8 per kualitas -> variant -> segmen .ts.
-// xVideos: halaman video memuat master m3u8 langsung -> variant -> .ts.
-// Kalau DNS lokal nge-sinkhole host-nya (internetpositif.ioh.co.id),
-// fetch otomatis fallback ke DoH (Cloudflare/Google) + connect-to-IP dengan
-// SNI (pola sama kayak kb). Segmen video diunduh paralel di Node (bukan
-// ffmpeg) lalu di-concat ffmpeg dari file lokal, jadi nggak depend ke
-// DNS system untuk segmennya.
 
 const WEST_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
-/** Resolver DoH + state host yang ke-sinkhole (pola kb; endpoint sama). */
 const westDohCache = new Map();
 const westSinkholed = new Set();
 async function westDohResolve(host, { refresh = false } = {}) {
@@ -4181,26 +3751,12 @@ if (a.length) { westDohCache.set(host, a); return a; }
 return [];
 }
 
-/** Tanda error yang mengindikasikan sinkhole / masalah jaringan lokal. */
 const WEST_NET_ERR = /does not match certificate|altnames|SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPROTO|timeout|socket hang up/i;
 
-// ── anti-block provider barat ─────────────────────────────────────
-// WAF/antibot ngadepi: (1) deteksi challenge/403/451 -> E_BLOCKED dgn hint
-// proxy, (2) rotasi fingerprint global (UA+Accept-Encoding) pas kena
-// blokir/429, (3) pool proxy PROXY (undici ProxyAgent, scope "cdn") saat
-// --proxy diset, (4) patuh Retry-After pada 429, (5) warm-up (WARMUP)
-// sebelum request inti, (6) headless fallback (playwright/puppeteer,
-// opsional) untuk JS-challenge. Host barat tidak terdaftar di MIRRORS /
-// CDN_HOSTS (SSRF guard lama), jadi proxy-nya via global fetch + dispatcher
-// sendiri, bukan lewat req().
 
-/** UA west mutable (rotasi saat block/429). */
 let westUa = WEST_UA;
-/** Host yang sudah di-warm-up (stealth), sekali per host per run. */
 const westWarmed = new Set();
 
-/** Stealth auto-maks: jeda antar request metadata west (non-binary) per
- * host; segmen/binary dilewati biar download tetap paralel. */
 let WEST_STEALTH_DELAY = 5000;
 const westLastFetch = new Map();
 function westThrottleWait(host, binary) {
@@ -4211,13 +3767,11 @@ westLastFetch.set(host, Date.now());
 return gap > 0 ? gap : 0;
 }
 
-/** Rotasi fingerprint global + ganti UA west (dipanggil saat 403/429/challenge). */
 function westRotateFingerprint() {
 rotateFingerprint();
 westUa = getProfile().ua;
 }
 
-/** Alasan sebuah respons itu WAF/antibot/challenge; null = tidak diblokir. */
 function westBlockReason(status, headers, sample) {
 const h = {};
 for (const [k, v] of Object.entries(headers || {})) h[k.toLowerCase()] = Array.isArray(v) ? v.join(",") : String(v);
@@ -4231,7 +3785,6 @@ if (status === 451) return "HTTP 451 (blokir legal/regional)";
 return null;
 }
 
-/** Apakah hostname literal IP privat/lokal (SSRF). */
 function westIsPrivateIp(h) {
 if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(h)) return false;
 const o = h.split(".").map(Number);
@@ -4243,8 +3796,6 @@ if (o[0] === 192 && o[1] === 168) return true;
 return false;
 }
 
-/** Proteksi SSRF ringan: URL hasil parse (master m3u8/segmen dari halaman)
- * harus https + host publik (IP privat/.local/.internal ditolak). */
 function westAssertSafeUrl(url) {
 const u = new URL(url);
 if (u.protocol !== "https:") throw new ScrapeError(`skema tidak diizinkan untuk barat: ${u.protocol}`, "E_URL");
@@ -4253,7 +3804,6 @@ if (westIsPrivateIp(h)) throw new ScrapeError(`host IP privat diblok: ${h}`, "E_
 if (/^localhost$|(^|\.)local$|(^|\.)internal$|(^|\.)lan$/.test(h)) throw new ScrapeError(`host internal diblok: ${h}`, "E_URL");
 }
 
-/** Satu fetch node:http(s); useDoh = connect ke IP hasil DoH + SNI host. */
 async function westFetchOnce(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, maxRedirects = 5, binary = false, useDoh = false, ipIdx = 0 } = {}) {
 if (!TEST_NET) westAssertSafeUrl(url);
 const u = new URL(url);
@@ -4313,9 +3863,6 @@ req.end();
 });
 }
 
-/** West fetch via global fetch + undici ProxyAgent (hanya saat --proxy
- * diset). Pakai pool PROXY yang sama dengan provider lama (scope "cdn");
- * credential proxy tidak bocor (ProxyPool). */
 async function westFetchProxy(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, binary = false } = {}) {
 const mod = await loadUndici();
 if (mod === "no") throw new ScrapeError("proxy butuh undici (npm i undici)", "E_DEP");
@@ -4349,10 +3896,6 @@ res.headers.forEach((v, k) => { h2[k] = v; });
 return { status: res.status, ok: res.status >= 200 && res.status < 300, url: res.url || url, headers: h2, buf, body: binary ? buf : buf.toString("utf8"), proxyUrl: picked ? picked.url : null };
 }
 
-/** Headless browser fallback (playwright|puppeteer; dependency opsional).
- * Dipakai saat fetch plain kena JS-challenge: browser menyelesaikan
- * challenge, hasilnya = html halaman + cookies (disimpan ke JAR global).
- * @returns {Promise<{ok:boolean, html?:string, cookies?:string, reason?:string}>} */
 async function westHeadless(url, ref) {
 let eng = null, page = null;
 let cleanup = async () => { };
@@ -4372,8 +3915,6 @@ const pup = await import("puppeteer");
 const P = pup.default || pup;
 eng = await P.launch({ headless: true, args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"] });
 page = await eng.newPage();
-// anti-detect: UA non-headless + matikan navigator.webdriver (CF detek
-// "HeadlessChrome"/webdriver). Jalan pas ms/west kena CF JS-challenge.
 try { await page.setUserAgent(getProfile().ua); } catch { }
 try { await page.evaluateOnNewDocument("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"); } catch { }
 cleanup = () => eng.close();
@@ -4385,8 +3926,6 @@ return { ok: false, reason: `headless engine tidak tersedia (playwright/puppetee
 if (ref) { try { await page.goto(ref, { waitUntil: "domcontentloaded", timeout: 20000 }); } catch { } }
 await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
 try { await page.waitForLoadState("networkidle", { timeout: 20000 }); } catch { }
-// tunggu CF/JS challenge auto-resolve: cek tiap 2s s/d ~30s, henti saat
-// halaman bukan challenge lagi (cf_clearance terbit, title normal)
 for (let i = 0; i < 15; i++) {
 const sample = await page.content().catch(() => "");
 if (!looksChallenge(sample)) break;
@@ -4403,23 +3942,17 @@ try { await cleanup(); } catch { }
 }
 }
 
-/** westFetch: retry transient (429/5xx/timeout); fallback DoH kalau host
- * ke-sinkhole DNS lokal (deteksi dari error TLS/net, diingat per-host);
- * anti-block: proxy pool (PROXY), rotasi fingerprint, patuh Retry-After,
- * deteksi WAF/antibot -> E_BLOCKED + headless fallback (jika engine ada). */
 async function westFetch(url, opts = {}) {
 if (!TEST_NET) westAssertSafeUrl(url);
 const retries = opts.retries ?? 3;
 let lastErr;
 const u0 = new URL(url);
-// stealth auto-maks: jeda antar request metadata per host
 {
 const tw = westThrottleWait(u0.hostname, !!opts.binary);
 if (tw > 0) await sleep(tw);
 }
 for (let attempt = 0; attempt < retries; attempt++) {
 if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-// warm-up (stealth auto): akses halaman ringan host dulu, sekali per host
 if (!westWarmed.has(u0.hostname)) {
 westWarmed.add(u0.hostname);
 try {
@@ -4434,7 +3967,6 @@ try {
 const r = PROXY
 ? await westFetchProxy(url, { method: opts.method, headers: opts.headers, ref: opts.ref, timeoutMs: opts.timeoutMs, binary: opts.binary })
 : await westFetchOnce(url, { ...opts, useDoh, ipIdx: attempt });
-// deteksi WAF/antibot/challenge (4xx bermarker ATAU 200 isi challenge)
 const sample = typeof r.body === "string" ? r.body : (r.buf ? r.buf.toString("utf8", 0, 8000) : "");
 const reason = westBlockReason(r.status, r.headers, sample);
 if (reason) {
@@ -4479,9 +4011,6 @@ if (!PROXY && !useDoh && WEST_NET_ERR.test(String(e?.message || e))) westSinkhol
 if (lastErr instanceof ScrapeError) throw lastErr;
 throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
-/** Unduh video full dari playlist HLS: segmen .ts diunduh paralel di Node
- * (westFetch, DoH-capable) -> file lokal -> ffmpeg concat -> .mp4 valid.
- * Playlist master (isi #EXT-X-STREAM-INF) dipecah dulu ke variant terbesar. */
 async function westDownloadHls(playlistUrl, outBase, opts = {}) {
  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduhan barat butuh ffmpeg", "E_DEP");
  const ref = opts.ref || "";
@@ -4554,7 +4083,6 @@ async function westDownloadHls(playlistUrl, outBase, opts = {}) {
 }
 
 
-/** Pilih variant terdekat dengan --res (default 720p); by luas piksel. */
 function pickVariantByRes(variants, res) {
   if (!variants || !variants.length) return null;
   let target = 1280 * 720;
@@ -4575,14 +4103,12 @@ function pickVariantByRes(variants, res) {
   return scored[0];
 }
 
-// ── RedTube (rt) ──
 const RT_HOST = "www.redtube.com";
 
 async function rtFetch(url, opts = {}) {
   return westFetch(url, opts);
 }
 
-/** Parse kartu video RedTube: <li data-video-id data-testid="video-box">. */
 function rtParseCards(html) {
   const items = [];
   const seen = new Set();
@@ -4610,7 +4136,6 @@ function rtParseCards(html) {
   return items;
 }
 
-/** Parse halaman video RedTube: judul, durasi, thumb, endpoint HLS bertoken. */
 function rtParseVideoPage(html, pageUrl) {
   const s = String(html || "");
   const id = (String(pageUrl || "").match(/redtube\.com\/(\d+)/) || [])[1] || "";
@@ -4635,7 +4160,6 @@ function rtParseVideoPage(html, pageUrl) {
   return { id, slug: id, title, thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null, duration, hlsUrl, pageUrl };
 }
 
-/** Validasi target rt: id angka atau URL redtube.com/<id>. */
 function rtValidateTarget(t) {
   const s = String(t).trim();
   if (/^https:\/\/(?:www\.)?redtube\.com\/\d+(?:\/)?(?:[?#].*)?$/i.test(s)) {
@@ -4645,7 +4169,6 @@ function rtValidateTarget(t) {
   throw new ArgError(`target rt harus id angka atau URL redtube: "${s}"`);
 }
 
-/** Ambil daftar variant HLS RedTube + resolusi asli dari master m3u8. */
 async function rtFetchVariants(video) {
   if (!video.hlsUrl) throw new ScrapeError("endpoint HLS tak ditemukan di halaman video", "E_PARSE");
   const r = await rtFetch(video.hlsUrl, { ref: video.pageUrl });
@@ -4684,7 +4207,6 @@ async function rtFetchVariants(video) {
   return out;
 }
 
-/** Metadata lengkap RedTube + variant HLS; token diambil fresh tiap panggilan. */
 async function rtVideo(target, res = null) {
   const u = rtValidateTarget(target);
   const r = await rtFetch(u, { ref: `https://${RT_HOST}/` });
@@ -4698,7 +4220,6 @@ async function rtVideo(target, res = null) {
   return v;
 }
 
-/** Unduh video full RedTube via ffmpeg dari master m3u8 variant terpilih. */
 async function rtDownloadHls(video, outBase, opts = {}) {
  const best = pickVariantByRes(video.variants, opts.res);
  const variantUrl = best ? best.uri : video.m3u8;
@@ -4885,7 +4406,6 @@ async function cmdRtDl(targets, opts) {
   }
 }
 
-/** Dispatcher `rt <subcommand>`. */
 async function cmdRt(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
@@ -4925,14 +4445,12 @@ async function cmdRt(pos, flags, opts) {
   }
 }
 
-// ── XVideos (xv) ──
 const XV_HOST = "www.xvideos.com";
 
 async function xvFetch(url, opts = {}) {
   return westFetch(url, opts);
 }
 
-/** Parse kartu video XVideos: <div id="video_<kode>"> ... thumb/title/duration. */
 function xvParseCards(html) {
   const items = [];
   const seen = new Set();
@@ -4964,7 +4482,6 @@ function xvParseCards(html) {
   return items;
 }
 
-/** Parse halaman video XVideos: judul, durasi, thumb, master m3u8. */
 function xvParseVideoPage(html, pageUrl) {
   const s = String(html || "");
   const id = (String(pageUrl || "").match(/video\.([a-z0-9]+)/i) || [])[1] || "";
@@ -4982,7 +4499,6 @@ function xvParseVideoPage(html, pageUrl) {
   return { id, title, thumb, duration, m3u8, pageUrl };
 }
 
-/** Validasi target xv: kode polos, path /video.<kode>/<slug>, atau URL. */
 function xvValidateTarget(t) {
   const s = String(t).trim();
   if (/^https:\/\/(?:www\.)?xvideos\.com\/video\.[a-z0-9]+\/[^\s]*$/i.test(s)) {
@@ -4995,7 +4511,6 @@ function xvValidateTarget(t) {
   throw new ArgError(`target xv harus kode video, path /video.<kode>/<slug>, atau URL xvideos: "${s}"`);
 }
 
-/** Parse master m3u8 XVideos -> daftar variant {w,h,uri}. */
 function xvParseVariants(body, masterUrl) {
   const lines = String(body || "").split(/\r?\n/).map((l) => l.trim());
   const variants = [];
@@ -5014,7 +4529,6 @@ function xvParseVariants(body, masterUrl) {
   return variants;
 }
 
-/** Metadata lengkap XVideos + daftar variant dari master m3u8. */
 async function xvVideo(target, res = null) {
   const u = xvValidateTarget(target);
   const r = await xvFetch(u, { ref: `https://${XV_HOST}/` });
@@ -5031,7 +4545,6 @@ async function xvVideo(target, res = null) {
   return v;
 }
 
-/** Unduh video full XVideos via ffmpeg dari variant playlist terpilih. */
 async function xvDownloadHls(video, outBase, opts = {}) {
  const best = pickVariantByRes(video.variants, opts.res);
  const variantUrl = best ? best.uri : video.variantUrl;
@@ -5221,7 +4734,6 @@ async function cmdXvDl(targets, opts) {
   }
 }
 
-/** Dispatcher `xv <subcommand>`. */
 async function cmdXv(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
@@ -5261,18 +4773,7 @@ async function cmdXv(pos, flags, opts) {
   }
 }
 
-// ── mode multi-provider (mp) ────────────────────────────────────────
-// Orkestrasi semua provider (ms/kb/xh/js/bi/rt/xv) dalam satu command:
-// search/list "langsung semua provider" (sekuen, capture JSON per
-// provider, hasil digabung + label), dan info/dl via auto-detect
-// target -> provider (host URL atau heuristik bentuk; E_NOTFOUND =
-// fall-through ke kandidat berikutnya). Provider jalan SEKUENSIAL —
-// state global (STOP/CUR_CTL/JAR) singleton, nggak bisa paralel.
 
-// ── adapter missav (native) untuk registry mp ───────────────────────
-// Native missav (findMirror/CARD_RE/searchCollect) item-nya {slug,dur,
-// title} tanpa thumb; grid mp butuh it.thumb. Ambil satu halaman (new /
-// search), kumpulkan item + thumb surrit, output JSON blob (mode mp).
 async function msCollectPage(kind, arg, page, opts = {}) {
 const lang = String(opts.lang || "en").toLowerCase();
 const q = encodeURIComponent(arg || "");
@@ -5291,8 +4792,6 @@ items.push({ slug, dur, title: decodeEntities(title.trim()), thumb: `https://d.s
 return items;
 }
 
-/** Normalisasi target missav -> slug bare (svmgm-057). Terima slug,
- * path, atau URL halaman video (segmen path terakhir = slug). */
 function msValidateTarget(t) {
 const s = String(t).trim();
 if (SLUG_RE.test(s)) return s.toLowerCase();
@@ -5304,7 +4803,6 @@ if (SLUG_RE.test(last)) return last.toLowerCase();
 throw new ArgError(`target missav harus slug (mis. svmgm-057) atau URL halaman video: "${s}"`);
 }
 
-/** Output satu halaman missav jadi blob JSON (mode mp) / TSV (non-json). */
 async function msProviderItems(kind, arg, page, opts) {
 let items = [];
 try { items = await msCollectPage(kind, arg, page, opts); } catch { }
@@ -5318,9 +4816,6 @@ for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb}`);
 
 const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv"];
 
-/** Registry multi-provider: fungsi native provider + validator bentuk
- * (lempar ArgError kalau target bukan format provider itu).
- * itemRef = target download dari sebuah item list/search. */
 const MP_PROVIDERS = {
 ms: { label: "missav", itemRef: (i) => i.slug || "", validate: msValidateTarget, info: (t, o) => cmdInfo(msValidateTarget(t), o.lang || "en", o.thumbs !== false), dl: (ts, o) => cmdDl(ts.map(msValidateTarget), o), search: (q, p, o, sp) => msProviderItems("search", q, sp, o), list: (sp, p, o) => msProviderItems("list", null, sp, o) },
 kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts.map(validateSlug), o), search: (q, p, o, sp) => cmdKbSearch(q, p, o, sp), list: (s, p, o) => cmdKbList(s, p, o) },
@@ -5331,7 +4826,6 @@ rt: { label: "redtube", itemRef: (i) => i.id || i.slug || "", validate: rtValida
 xv: { label: "xvideos", itemRef: (i) => i.id || i.slug || "", validate: xvValidateTarget, info: cmdXvInfo, dl: cmdXvDl, search: cmdXvSearch, list: cmdXvList },
 };
 
-/** Parse --providers: kosong = semua 6, selain itu subset valid. */
 function mpParseProviders(spec) {
 if (!spec || !String(spec).trim()) return MP_ALL.slice();
 const ks = String(spec).split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -5341,9 +4835,6 @@ const seen = new Set();
 return ks.filter((k) => (seen.has(k) ? false : (seen.add(k), true)));
 }
 
-/** Kandidat provider terurut dari bentuk target: host URL paling kuat,
- * lalu heuristik (id xh, angka, kode alfanumerik, slug). Ambiguitas
- * diselesaikan runtime via fall-through E_NOTFOUND saat info/dl. */
 function mpDetectProvider(target) {
 const s = String(target).trim().toLowerCase();
 if (s.includes("redtube.com")) return ["rt"];
@@ -5351,17 +4842,14 @@ if (s.includes("xvideos.com")) return ["xv"];
 if (s.includes("xhamster.com")) return ["xh"];
 if (s.includes("jsubindo.xyz")) return ["js"];
 if (s.includes("bokepi.tv") || s.includes("vidara.to")) return ["bi"];
-if (MIRRORS.some((m) => s.includes(m))) return ["ms"]; // missav/JAV = provider native
+if (MIRRORS.some((m) => s.includes(m))) return ["ms"];
 if (/^xh[a-z0-9]{4,}$/.test(s) || /-xh[a-z0-9]+$/.test(s)) return ["xh"];
 if (/^\d{4,}$/.test(s)) return ["rt", "js"];
 if (/^[a-z0-9]{6,32}$/.test(s)) return ["xv", "js", "bi", "kb"];
-if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["ms", "kb", "bi", "js", "xh"]; // slug missav dulu
+if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["ms", "kb", "bi", "js", "xh"];
 return MP_ALL.slice();
 }
 
-/** Jalankan fn sambil capture console.log. Provider mode-json nulis
- * satu blob JSON (pretty, bisa multi-baris dalam satu log call);
- * output non-JSON ("(tidak ada hasil)") -> parsed = null. */
 async function withCappedLog(fn) {
 const orig = console.log;
 const lines = [];
@@ -5375,21 +4863,17 @@ try { parsed = JSON.parse(l); break; } catch { }
 return { lines, parsed };
 }
 
-/** Jalanin search/list di semua provider ROUND-ROBIN: round N = halaman N
- * semua provider berurutan, jeda 2s tiap ganti provider. pages = jumlah
- * round (0 = s/d cap 100). Provider berhenti dini saat halaman kosong/
- * stagnan atau fetch-nya gagal. @returns {Array<{provider,label,ok,total,items,error?}>} */
 async function mpRunAll(mode, arg, pages, keys, dlOpts) {
 const PAUSE = 2000;
 const basePage = mode === "list" ? Math.max(1, Number(arg) || 1) : 1;
 const rounds = pages === 0 ? 100 : Math.max(1, pages);
-const cap = Number(dlOpts.perProvider) || 0; // --per N: max video/provider (0 = tak terbatas)
+const cap = Number(dlOpts.perProvider) || 0;
 const results = keys.map((key) => ({ provider: key, label: MP_PROVIDERS[key].label, ok: true, total: 0, items: [], error: null }));
 const seen = keys.map(() => new Set());
 const alive = keys.map(() => true);
 let first = true;
 for (let round = 1; round <= rounds; round++) {
-if (STOP || !alive.some(Boolean)) break; // Ctrl+C = stop scan
+if (STOP || !alive.some(Boolean)) break;
 for (let i = 0; i < keys.length; i++) {
 if (!alive[i]) continue;
 if (!first) await sleep(PAUSE);
@@ -5402,7 +4886,7 @@ try {
 const page = basePage + round - 1;
 const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, page) : P.list(page, 1, popts));
 for (const it of parsed?.items || []) {
-if (cap && rec.items.length >= cap) break; // --per N: cap terpenuhi
+if (cap && rec.items.length >= cap) break;
 const ref = P.itemRef(it);
 if (ref && seen[i].has(ref)) continue;
 if (ref) seen[i].add(ref);
@@ -5410,36 +4894,28 @@ rec.items.push(it);
 fresh++;
 }
 } catch (e) {
-if (e instanceof ScrapeError && e.code === "E_ABORT") { alive[i] = false; } // Ctrl+C: stop, item sebagian tetap dipake
+if (e instanceof ScrapeError && e.code === "E_ABORT") { alive[i] = false; }
 else { rec.ok = false; rec.error = e?.message || String(e); alive[i] = false; }
 }
 rec.total = rec.items.length;
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `+${fresh} (total ${rec.total})` : `gagal — ${rec.error}`}`);
-if (rec.ok && (fresh === 0 || (cap && rec.total >= cap))) alive[i] = false; // kosong / stagnan / cap --per terpenuhi
+if (rec.ok && (fresh === 0 || (cap && rec.total >= cap))) alive[i] = false;
 }
 }
 return results;
 }
 
-/** Render hasil gabungan: -J = JSON satu blob; non-TTY = TSV dengan
- * kolom provider; TTY = daftar bernomor per-group + pick download. */
 
-/** Tampilin hasil mp sebagai grid: N kolom menyamping, tiap baris = label +
- * thumbnail kecil (lebar = col terminal / N). Nomor tetap row-major 1..total
- * (sama dgn picker). */
 async function mpRenderGrid(flat, dlOpts, cols, colw) {
-const gridH = Math.max(3, Math.round((colw * 9) / 16)); // kotak gambar ~16:9
+const gridH = Math.max(3, Math.round((colw * 9) / 16));
 const doThumbs = dlOpts.thumbs !== false;
 for (let g = 0; g < flat.length; g += cols) {
-if (STOP) break; // Ctrl+C: berhenti render sisa baris
+if (STOP) break;
 const group = flat.slice(g, g + cols);
 const line = group.map((e, i) =>
 `${String(g + i + 1).padStart(3)} [${e.key}] ${e.it.title || e.ref || ""}`.slice(0, colw).padEnd(colw)).join("");
 console.log(line);
 if (!doThumbs) continue;
-// Paralel: fetch + convert (downscale) semua sel baris ini serentak
-// (jaringan = bottleneck utama); baru tulis ke terminal serial karena
-// cursor satu sumber daya.
 const cells = await Promise.all(group.map(async (e) => {
 if (STOP) return null;
 let img = null;
@@ -5454,13 +4930,13 @@ for (let j = 0; j < cells.length; j++) {
 if (STOP) break;
 const c = cells[j];
 if (!c) continue;
-process.stdout.write("\x1b7"); // anchor = kiri-atas baris gambar
+process.stdout.write("\x1b7");
 if (j) process.stdout.write(`\x1b[${j * colw}C`);
 const h = await placeGridImage(c.png, c.img, c.ref, colw, gridH);
-process.stdout.write("\x1b8"); // balik ke anchor (cursor gak nyasar)
+process.stdout.write("\x1b8");
 maxH = Math.max(maxH, h);
 }
-if (maxH) process.stdout.write(`\x1b[${maxH + 1}B`); // turun ke label baris berikutnya
+if (maxH) process.stdout.write(`\x1b[${maxH + 1}B`);
 }
 }
 
@@ -5474,7 +4950,7 @@ if (!isInteractive(dlOpts)) {
 for (const rec of results) {
 if (!rec.ok) { console.log(`${rec.provider}\t-\t(gagal) ${rec.error}`); continue; }
 const P = MP_PROVIDERS[rec.provider];
-if (!rec.items.length) { console.log(`${rec.provider}\t-\t(0 hasil)`); continue; } // provider ok tapi 0 item (mirror down/diblok) tetap keliatan, gak silent
+if (!rec.items.length) { console.log(`${rec.provider}\t-\t(0 hasil)`); continue; }
 for (const it of rec.items) console.log(`${rec.provider}\t${P.itemRef(it)}\t${it.title || ""}\t${it.thumb || ""}`);
 }
 return;
@@ -5489,7 +4965,7 @@ perProvider.push({ P, rec });
 for (const it of rec.items) flat.push({ key: rec.provider, ref: P.itemRef(it), it });
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
-const cols = Math.max(1, Number(dlOpts.gridCols) || 1); // default vertikal (turun)
+const cols = Math.max(1, Number(dlOpts.gridCols) || 1);
 const colw = Math.floor((process.stdout.columns || 80) / cols);
 if (cols > 1 && colw >= 12) { await mpRenderGrid(flat, dlOpts, cols, colw); }
 else {
@@ -5498,13 +4974,13 @@ for (const { P, rec } of perProvider) {
 LOG.note(`── ${P.label} (${rec.items.length}) ──`);
 for (const it of rec.items) {
 offset++;
-const idx = offset; // nomor global row-major (sama dgn grid/picker)
+const idx = offset;
 console.log(`${String(idx).padStart(3)} [${rec.provider}] ${P.itemRef(it)} ${it.title || it.slug || it.id || it.code || ""}`);
-if (!STOP) await renderThumbUrl(it.thumb, P.itemRef(it), dlOpts); // skip sisa thumbnail setelah Ctrl+C
+if (!STOP) await renderThumbUrl(it.thumb, P.itemRef(it), dlOpts);
 }
 }
 }
-SIGINT_MODE = "prompt"; // Ctrl+C di picker = exit (sama kayak native)
+SIGINT_MODE = "prompt";
 const picks = await pickNumbers(flat.length, "pilih nomor download (gabungan semua provider)");
 if (!picks.length) { LOG.note("keluar"); return; }
 SIGINT_MODE = "download";
@@ -5523,9 +4999,6 @@ LOG.err(`${f.ref}: ${e.message}`);
 }
 }
 
-/** Unduh multi-provider: deteksi provider dari tiap target, coba
- * kandidat berurutan. ArgError/E_NOTFOUND = bentuk/404 -> provider
- * berikutnya; selain itu (E_ABORT/E_BLOCKED/E_DEP/E_NET/E_HTTP) stop. */
 async function mpDl(targets, dlOpts) {
 for (const t of targets) {
 if (STOP) break;
@@ -5542,9 +5015,6 @@ done = true;
 break;
 } catch (e) {
 if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
-// ArgError / E_NOTFOUND / E_PARSE / E_NET / E_HTTP = "bukan video di
-// provider ini" (atau provider itu tak terjangkau di jaringan ini) ->
-// fall-through ke kandidat berikutnya. E_BLOCKED/E_DEP/E_MUX fatal.
 if (e instanceof ArgError || (e instanceof ScrapeError && ["E_NOTFOUND", "E_PARSE", "E_NET", "E_HTTP"].includes(e.code))) {
 lastErr = e;
 LOG.note(`${P.label}: ${e.message.slice(0, 80)} — coba provider lain…`);
@@ -5561,7 +5031,6 @@ throw new ScrapeError(`target "${t}" tak ditemukan di provider: ${msgs}`, "E_NOT
 }
 }
 
-/** Info multi-provider: deteksi + fall-through E_NOTFOUND. */
 async function mpInfo(target, dlOpts) {
 const cands = mpDetectProvider(target);
 let lastErr = null;
@@ -5584,8 +5053,6 @@ const rl = createInterface({ input: process.stdin, output: process.stdout });
 try { return (await ask(rl, question)).trim(); } finally { rl.close(); }
 }
 
-/** Menu interaktif `mp` (tanpa subcommand, TTY): cari semua / list
- * semua / input manual (auto-detect) / keluar; loop balik ke menu. */
 async function mpMenu(flags, dlOpts) {
 while (true) {
 SIGINT_MODE = "prompt";
@@ -5650,7 +5117,6 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 - lihat LEGAL.md sebelum menggunakan`;
 }
 
-/** Dispatcher `mp <subcommand>`. */
 async function cmdMp(pos, flags, opts) {
 opts.thumbs = !flags["no-thumbs"];
 if (flags.col) opts.gridCols = flags.col;
@@ -5727,7 +5193,7 @@ delay: { short: "d", type: "int", min: 0, max: 60000 },
 from: { short: "f", type: "string" },
 "no-thumbs": { short: "T", type: "bool" },
 "col": { type: "int", min: 1, max: 8 },
-per: { type: "int", min: 1 }, // max video per provider (mp search/list)
+per: { type: "int", min: 1 },
 resume: { short: "R", type: "bool" },
 "keep-ts": { short: "k", type: "bool" },
 fast: { short: "F", type: "bool" },
@@ -5747,7 +5213,6 @@ selftest: { type: "bool" },
 };
 
 class ArgError extends Error {
-/** @param {string} message */
 constructor(message) {
 super(message);
 this.name = "ArgError";
@@ -5781,23 +5246,11 @@ if (v === "false" || v === "0") return false;
 throw new ArgError(`nilai boolean tidak valid: "${v}"`);
 }
 
-/**
- * Parser arg CLI: short flags (menggabung boleh untuk bool), long flags,
- * --flag=value, validasi ketat, -- sebagai pemisah positional.
- * Semua flag berlaku untuk semua command (seperti parser lama); yang
- * tidak dikenali ditolak, bukan mengonsum arg berikutnya.
- */
 class ArgParser {
-/**
- * @param {string} cmd
- * @param {string[]} argv
- * @returns {{flags: Record<string, string | boolean>, pos: string[]}}
- */
 static parse(cmd, argv) {
 const shorts = new Map();
 for (const [long, spec] of Object.entries(FLAG_SPEC))
 if (spec.short) shorts.set(spec.short, long);
-/** @type {Record<string, string | boolean>} */
 const flags = {};
 const pos = [];
 for (let i = 0; i < argv.length; i++) {
@@ -5841,18 +5294,10 @@ return { flags, pos };
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
-/**
- * @param {string} s
- * @returns {string}
- */
 function validateSlug(s) {
 if (!SLUG_RE.test(s)) throw new ArgError(`slug tidak valid: "${s}" (format huruf/angka/-, maks 64)`);
 return s.toLowerCase();
 }
-/**
- * @param {string} s
- * @returns {string}
- */
 function validateQuery(s) {
 if (!s || s.length > 120 || /[\x00-\x1f]/.test(s)) throw new ArgError("query tidak valid (1-120 karakter, tanpa control character)");
 return s;
@@ -5896,12 +5341,10 @@ this.fail404 = new Set();
 this.fail429 = new Map();
 this.delayMs = 0;
 this.stats = { req: 0, active: 0, maxActive: 0 };
-/** @type {Buffer[]} */
 this.segs = [];
 this.segValid = false;
 this.uuid = "aaaaaaaa-1111-2222-3333-444444444444";
 this.port = 0;
-/** @type {http.Server | null} */
 this.server = null;
 }
 get base() { return `http://127.0.0.1:${this.port}/`; }
@@ -5912,11 +5355,6 @@ this.fail429.clear();
 this.delayMs = 0;
 this.stats = { req: 0, active: 0, maxActive: 0 };
 }
-/**
- * @param {Buffer[]} segs
- * @param {boolean} valid
- * @returns {Promise<string>}
- */
 async start(segs, valid) {
 this.segs = segs;
 this.segValid = valid;
@@ -5930,10 +5368,6 @@ close() {
 if (this.server) this.server.close();
 this.server = null;
 }
-/**
- * @param {http.IncomingMessage} req
- * @param {http.ServerResponse} res
- */
 route(req, res) {
 this.stats.req++;
 this.stats.active++;
@@ -5973,7 +5407,6 @@ return res.end(out);
 res.writeHead(404);
 res.end("not found");
 }
-/** @type {number} */
 mediaN = 12;
 }
 
@@ -6184,8 +5617,6 @@ check(!jar.header("https://x.test/a").includes("dead"), "cookie expiry Max-Age=0
 }
 
 {
-// cache cf_clearance: round-trip + expiry gating + drop (host key unik,
-// di-cleanup biar gak nyamporin cache riil)
 const host = "selftest-ms";
 dropClearance(host);
 setClearance(host, "cf_clearance=ABC; user_uuid=1", "TEST-UA", 60000);
@@ -6271,7 +5702,6 @@ TEST_NET = true;
 try { assertCdnUrl("http://127.0.0.1:9/x"); check(true, "urlguard loopback test mode"); } catch { check(false, "urlguard loopback test mode"); }
 TEST_NET = false;
 
-// ── helper interaktif: thumbnail, kartu, kualitas, variant parser ──
 {
  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -6311,7 +5741,6 @@ TEST_NET = false;
  check(vars.length === 2 && vars[1].w === 720 && vars[1].h === 1280 && vars[1].uri === "https://cdn.example/high/index.m3u8", "bi: parseVariants + resolve url");
 }
 
-// ── provider kingbokep.tv: parser, durasi, validasi ──
 {
  const voFixture = `<html><head><script type="application/ld+json">` +
  `{"@context":"https://schema.org","@type":"VideoObject","name":"Video Hani Bondol",` +
@@ -6346,7 +5775,6 @@ TEST_NET = false;
  check(bad instanceof ArgError, "kb: slug invalid ditolak");
 }
 
-// ── provider xhamster.com: parser kartu, durasi, validasi target ──
 {
  const cardFixture = `<a class="video-thumb__image-container" data-role="thumb-link" href="https://xhamster.com/videos/foo-bar-xhABC12" data-previewvideo="x"><img class="thumb-image-container__image" src="https://ic-vt-nss.xhcdn.com/a/xyz/1280x720.1.jpg"></a>` +
  `<a class="video-thumb__image-container" href="https://xhamster.com/videos/foo-bar-xhABC12"></a>` +
@@ -6372,7 +5800,6 @@ TEST_NET = false;
  check(bad instanceof ArgError, "xh: target invalid ditolak");
 }
 
-// ── provider jsubindo.xyz: parser kartu, embed, validasi target ──
 {
  const cardFixture = `<div class="grid">` +
   `<a class="card" href="/embed/av4e28020b"><div class="thumb"><img src="https://jsubindo.xyz/u1/af5863.jpg" alt="HTMS-043"></div><div class="info"><div class="title">HTMS-043</div><div class="meta">11,425 view • 02/12/2026</div></div></a>` +
@@ -6402,7 +5829,6 @@ TEST_NET = false;
  check(bad instanceof ArgError, "js: target invalid ditolak");
 }
 
-// ── provider bokepi.tv: parser kartu, halaman video, durasi ISO, pilih variant ──
 {
  const cardFixture = `<div class="videos-list">` +
   `<article data-video-id="video_1" data-main-thumb="https://imgswipe.com/a.jpg" class="thumb-block video-preview-item post-224335"><a href="https://www.bokepi.tv/hijab-coklat-viral-224335/" title="Hijab Coklat Viral"><div class="post-thumbnail"><img src="https://imgswipe.com/a.jpg" alt="x"><span class="duration"><i class="fa fa-clock-o"></i> 12:26</span></div></a></article>` +
@@ -6451,7 +5877,6 @@ TEST_NET = false;
 
 {
 const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-at-"));
-// ── test provider barat: rt (redtube) & xv (xvideos) ──
 {
  const rtCardHtml =
  '<li class="video-item" data-video-id="191208091" data-testid="video-box">' +
@@ -6543,7 +5968,6 @@ const s = pr.snapshot();
 check(s.done === 3 && s.total === 10 && s.bytes === 42 && s.pct === 30, "progress snapshot");
 }
 
-// ── test anti-block: ProxyPool, fingerprint rotation, mirror score ──
 {
 const pool = new ProxyPool(["http://127.0.0.1:10000", "http://127.0.0.1:10001"]);
 check(pool.size === 2, "proxy pool size");
@@ -6561,11 +5985,8 @@ const after = ENC_CUR.v;
 check(typeof after === "string" && after.includes("gzip"), "fingerprint encoding rotasi");
 }
 {
-// mirror score: persist ke file temp, verifikasi load/save
 const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-mir-"));
 const origFile = MIRROR_SCORE_FILE;
-// patch MIRROR_SCORE_FILE ke dir temp via monkey-patch tidak mungkin (const);
-// jadi test logika scoring murni
 MIRROR_SCORE.clear();
 MIRROR_SCORE.set("a.test", { ok: 10, fail: 1, avgMs: 200, lastBlock: 0 });
 MIRROR_SCORE.set("b.test", { ok: 1, fail: 9, avgMs: 9000, lastBlock: Date.now() });
@@ -6575,7 +5996,6 @@ check(mirrorHealth("unknown.test") === 0.5, "mirror health default 0.5");
 MIRROR_SCORE.clear();
 }
 
-// ── test anti-block west (rt/xv): deteksi blokir, SSRF, fingerprint ──
 {
 check(westBlockReason(200, { "cf-mitigated": "challenge" }, "x") === "cf-mitigated: challenge", "westBlockReason cf-mitigated");
 check(westBlockReason(403, { server: "CloudFront" }, "Access denied") !== null, "westBlockReason WAF CloudFront 403");
@@ -6601,7 +6021,6 @@ check(typeof westUa === "string" && westUa.startsWith("Mozilla/5.0"), "westRotat
 check(typeof acceptEncoding() === "string" && acceptEncoding().includes("gzip"), "westRotateFingerprint encoding valid");
 }
 {
-// stealth auto-maks: throttle metadata per host; binary & TEST_NET dilewati
 const d0 = WEST_STEALTH_DELAY;
 WEST_STEALTH_DELAY = 200;
 check(westThrottleWait("throttle-test.example", false) === 0, "westThrottle call pertama 0");
@@ -6611,8 +6030,6 @@ check(westThrottleWait("throttle-test.example", true) === 0, "westThrottle binar
 WEST_STEALTH_DELAY = d0;
 }
 {
-// headless: tanpa engine harus graceful (skip, bukan crash). Test hanya
-// saat kedua engine memang tak terpasang (launch browser nyata = lambat).
 const hasEng = await import("playwright").then(() => true, () => import("puppeteer").then(() => true, () => false));
 if (!hasEng) {
 const hr = await westHeadless("https://example.com/");
@@ -6620,7 +6037,6 @@ check(hr.ok === false && /engine tidak tersedia/.test(hr.reason || ""), "westHea
 } else { check(true, "westHeadless (engine ada; skip launch di selftest)"); }
 }
 
-// ── test multiprovider (mp): deteksi target, filter, capture ──
 {
 check(mpDetectProvider("https://www.redtube.com/302582651").join(",") === "rt", "mp URL redtube -> rt");
 check(mpDetectProvider("https://www.xvideos.com/video.hetmvdm0d28/x").join(",") === "xv", "mp URL xvideos -> xv");
@@ -6650,7 +6066,6 @@ check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28
 check(Object.keys(MP_PROVIDERS).length === 7, "mp registry 7 provider");
 }
 {
-// --per N: cap item per provider (provider di-mock, tanpa jaringan)
 const oS = MP_PROVIDERS.kb.search, oL = MP_PROVIDERS.kb.list;
 MP_PROVIDERS.kb.search = async () => { console.log(JSON.stringify({ total: 5, items: [1, 2, 3, 4, 5].map((n) => ({ slug: "s" + n })) })); };
 MP_PROVIDERS.kb.list = MP_PROVIDERS.kb.search;
@@ -6793,12 +6208,6 @@ LOG.verbose = !!flags.verbose;
 LOG.json = !!flags.json;
 DELAY_MS = flags.delay ?? 2000;
 
-// ── stealth & proxy ──────────────────────────────────────────────
-// --stealth: low (default) | medium | high
-//   medium → warm-up + backoff lebih panjang
-//   high   → warm-up + backoff + delay jeda antar request diperbesar
-// --proxy: daftar URL proxy (dipisah koma atau spasi), mis.
-//   "http://127.0.0.1:8080,socks5://user:pass@host:1080"
 const stealthLevel = flags.stealth ?? "low";
 if (stealthLevel === "medium") {
 WARMUP = true;
@@ -6816,7 +6225,6 @@ PROXY = new ProxyPool(urls);
 LOG.debug(`proxy: ${PROXY.summary()}`);
 }
 
-/** @type {DlOpts} */
 const dlOpts = {
 lang: flags.lang ?? "en",
 out: flags.out ?? ".",
