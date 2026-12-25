@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.0";
+const VERSION = "2.10.1";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -2353,7 +2353,7 @@ async function kbDownloadHls(m3u8Url, outBase, opts = {}) {
  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
  const listFile = path.join(segDir, "list.txt");
- fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+ fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
  const outMp4 = outBase + ".mp4";
  const tmpMp4 = outMp4 + ".part";
  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
@@ -2364,7 +2364,7 @@ async function kbDownloadHls(m3u8Url, outBase, opts = {}) {
  const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
  clearTimeout(ffKill); clearInterval(ffStop);
  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
- if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+ if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
  fs.renameSync(tmpMp4, outMp4);
  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
@@ -2532,6 +2532,11 @@ async function cmdKbDl(slugs, opts) {
  for (const slug of slugs) {
  if (STOP) break;
  const v = await kbVideo(slug, `https://${KB_HOST}/`);
+ if (opts.dryRun) {
+ if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "kb", target: slug, title: v.title }));
+ else LOG.note(`dry-run: ${v.title || slug} -> ${outDir} (tak diunduh)`);
+ continue;
+ }
  await renderThumbUrl(v.thumb, v.slug || slug, {
  ...opts,
  thumbFetch: async (u) => (await kbFetch(u, { binary: true, timeoutMs: 15000, retries: 2 })).buf,
@@ -2549,7 +2554,7 @@ async function cmdKbDl(slugs, opts) {
 async function cmdKb(pos, flags, opts) {
  const sub = pos[0];
  const rest = pos.slice(1);
- const kbOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
+ const kbOpts = { cat: flags.cat, json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
  if (!sub) { console.log(kbHelpText()); process.exitCode = 2; return; }
  switch (sub) {
  case "list": {
@@ -2842,7 +2847,7 @@ const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
 const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
 clearInterval(ffStop);
 if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
-if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
 kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
 fs.renameSync(tmpMp4, outMp4);
 const size = fs.statSync(outMp4).size;
@@ -3015,6 +3020,11 @@ for (const t of targets) {
 if (STOP) break;
 const url = xhValidateTarget(t);
 const v = await xhVideo(url, `https://${XH_HOST}/`);
+if (opts.dryRun) {
+if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "xh", target: t, title: v.title }));
+else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+continue;
+}
 await renderThumbUrl(v.thumb, v.id || v.slug, opts);
 if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
 const safe = cleanFileName(v.title || v.slug, v.id);
@@ -3029,7 +3039,7 @@ LOG.ok(`simpan: ${out}`);
 async function cmdXh(pos, flags, opts) {
 const sub = pos[0];
 const rest = pos.slice(1);
-const xhOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", thumbs: !flags["no-thumbs"] };
+const xhOpts = { cat: flags.cat, json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", thumbs: !flags["no-thumbs"] };
 if (!sub) { console.log(xhHelpText()); process.exitCode = 2; return; }
 switch (sub) {
 case "list": {
@@ -3248,7 +3258,7 @@ async function jsDownloadHls(video, outBase, opts = {}) {
   if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
   if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
   const listFile = path.join(segDir, "list.txt");
-  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
   const outMp4 = outBase + ".mp4";
   const tmpMp4 = outMp4 + ".part";
   const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
@@ -3259,7 +3269,7 @@ async function jsDownloadHls(video, outBase, opts = {}) {
   const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
   clearTimeout(ffKill); clearInterval(ffStop);
   if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
-  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
   kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
   fs.renameSync(tmpMp4, outMp4);
   if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
@@ -3420,6 +3430,11 @@ async function cmdJsDl(targets, opts) {
   for (const t of targets) {
     if (STOP) break;
     const v = await jsVideo(t);
+ if (opts.dryRun) {
+ if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "js", target: t, title: v.title }));
+ else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+ continue;
+ }
     await renderThumbUrl(v.thumb, v.code, opts);
     if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
     const safe = cleanFileName(v.title || v.code, v.code);
@@ -3434,7 +3449,7 @@ async function cmdJsDl(targets, opts) {
 async function cmdJs(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
-  const jsOpts = { json: !!flags.json, quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
+  const jsOpts = { json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
   if (!sub) { console.log(jsHelpText()); process.exitCode = 2; return; }
   switch (sub) {
     case "list": {
@@ -3724,7 +3739,7 @@ async function biDownloadHls(video, outBase, opts = {}) {
   if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
   if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
   const listFile = path.join(segDir, "list.txt");
-  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
   const outMp4 = outBase + ".mp4";
   const tmpMp4 = outMp4 + ".part";
   const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
@@ -3735,7 +3750,7 @@ async function biDownloadHls(video, outBase, opts = {}) {
   const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
   clearTimeout(ffKill); clearInterval(ffStop);
   if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
-  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
   kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
   fs.renameSync(tmpMp4, outMp4);
   if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
@@ -3916,6 +3931,11 @@ async function cmdBiDl(targets, opts) {
   for (const t of targets) {
     if (STOP) break;
     const v = await biVideo(t);
+ if (opts.dryRun) {
+ if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "bi", target: t, title: v.title }));
+ else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+ continue;
+ }
     await renderThumbUrl(v.thumb, v.slug, opts);
     if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
     const safe = cleanFileName(v.title || v.slug, v.slug);
@@ -3930,7 +3950,7 @@ async function cmdBiDl(targets, opts) {
 async function cmdBi(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
-  const biOpts = { cat: flags.cat, json: !!flags.json, quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
+  const biOpts = { cat: flags.cat, json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, res: flags.res, thumbs: !flags["no-thumbs"] };
   if (!sub) { console.log(biHelpText()); process.exitCode = 2; return; }
   switch (sub) {
     case "list": {
@@ -4340,7 +4360,7 @@ async function westDownloadHls(playlistUrl, outBase, opts = {}) {
  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
  const listFile = path.join(segDir, "list.txt");
- fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.join(segDir, String(i).padStart(5, "0") + ".ts")}'`).join("\n"));
+ fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
  const outMp4 = outBase + ".mp4";
  const tmpMp4 = outMp4 + ".part";
  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
@@ -4352,7 +4372,7 @@ async function westDownloadHls(playlistUrl, outBase, opts = {}) {
  clearTimeout(ffKill);
  clearInterval(ffStop);
  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
- if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_NET"); }
+ if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
  fs.renameSync(tmpMp4, outMp4);
  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
@@ -4678,6 +4698,11 @@ async function cmdRtDl(targets, opts) {
   for (const t of targets) {
     if (STOP) break;
     const v = await rtVideo(t, opts.res);
+ if (opts.dryRun) {
+ if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "rt", target: t, title: v.title }));
+ else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+ continue;
+ }
     await renderThumbUrl(v.thumb, v.id || v.slug, opts);
     if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
     const safe = cleanFileName(v.title || v.slug, v.id);
@@ -4692,7 +4717,7 @@ async function cmdRtDl(targets, opts) {
 async function cmdRt(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
-  const rtOpts = { json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
+  const rtOpts = { json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
   if (!sub) { console.log(rtHelpText()); process.exitCode = 2; return; }
   switch (sub) {
     case "list": {
@@ -5009,6 +5034,11 @@ async function cmdXvDl(targets, opts) {
   for (const t of targets) {
     if (STOP) break;
     const v = await xvVideo(t, opts.res);
+ if (opts.dryRun) {
+ if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "xv", target: t, title: v.title }));
+ else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+ continue;
+ }
     await renderThumbUrl(v.thumb, v.id || "xv", opts);
     if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
     const safe = cleanFileName(v.title || v.id, v.id || "xv");
@@ -5023,7 +5053,7 @@ async function cmdXvDl(targets, opts) {
 async function cmdXv(pos, flags, opts) {
   const sub = pos[0];
   const rest = pos.slice(1);
-  const xvOpts = { json: !!flags.json, quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
+  const xvOpts = { json: !!flags.json, dryRun: !!flags["dry-run"], quiet: !!flags.quiet, res: flags.res, out: flags.out || opts.out || ".", workers: opts.workers ?? 8, keepTs: !!opts.keepTs, thumbs: !flags["no-thumbs"] };
   if (!sub) { console.log(xvHelpText()); process.exitCode = 2; return; }
   switch (sub) {
     case "list": {
@@ -5073,7 +5103,7 @@ const MP_ALL = ["kb", "xh", "js", "bi", "rt", "xv"];
  * (lempar ArgError kalau target bukan format provider itu).
  * itemRef = target download dari sebuah item list/search. */
 const MP_PROVIDERS = {
-kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts, o), search: (q, p, o) => cmdKbSearch(q, p, o), list: (s, p, o) => cmdKbList(s, p, o) },
+kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts.map(validateSlug), o), search: (q, p, o) => cmdKbSearch(q, p, o), list: (s, p, o) => cmdKbList(s, p, o) },
 xh: { label: "xhamster", itemRef: (i) => i.id || i.slug || "", validate: xhValidateTarget, info: cmdXhInfo, dl: cmdXhDl, search: cmdXhSearch, list: cmdXhList },
 js: { label: "jsubindo", itemRef: (i) => i.code || i.slug || "", validate: jsValidateTarget, info: cmdJsInfo, dl: cmdJsDl, search: cmdJsSearch, list: cmdJsList },
 bi: { label: "bokepi", itemRef: (i) => i.slug || i.id || "", validate: biValidateTarget, info: cmdBiInfo, dl: cmdBiDl, search: cmdBiSearch, list: cmdBiList },
@@ -5214,7 +5244,7 @@ break;
 if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
 // ArgError / E_NOTFOUND / E_PARSE / E_NET / E_HTTP = "bukan video di
 // provider ini" (atau provider itu tak terjangkau di jaringan ini) ->
-// fall-through ke kandidat berikutnya. E_BLOCKED/E_DEP tetap fatal.
+// fall-through ke kandidat berikutnya. E_BLOCKED/E_DEP/E_MUX fatal.
 if (e instanceof ArgError || (e instanceof ScrapeError && ["E_NOTFOUND", "E_PARSE", "E_NET", "E_HTTP"].includes(e.code))) {
 lastErr = e;
 LOG.note(`${P.label}: ${e.message.slice(0, 80)} — coba provider lain…`);
@@ -5265,7 +5295,8 @@ const n = parseInt(ans, 10);
 if (!ans || n < 1 || n > 5) { LOG.note("keluar"); return; }
 try {
 if (n === 1) {
-const q = (await mpAskText("cari apa? (query): ")).trim();
+let q = (await mpAskText("cari apa? (query): ")).trim();
+try { q = validateQuery(q); } catch (e) { q = ""; LOG.err(e.message); }
 if (q) {
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
 let res;
@@ -5285,6 +5316,7 @@ CUR_CTL = new AbortController();
 try { await mpDl([t], dlOpts); } catch (e) { if (e instanceof ScrapeError && e.code === "E_ABORT") { LOG.note("dihentikan"); } else LOG.err(`${t}: ${e.message}`); } finally { CUR_CTL = null; }
 }
 } else if (n === 4) {
+SIGINT_MODE = "search";
 const t = (await mpAskText("target (URL/kode/ID; auto-detect provider): ")).trim();
 if (t) {
 try { await mpInfo(t, dlOpts); } catch (e) { if (e instanceof ScrapeError && e.code === "E_ABORT") { LOG.note("dihentikan"); } else LOG.err(`${t}: ${e.message}`); }
