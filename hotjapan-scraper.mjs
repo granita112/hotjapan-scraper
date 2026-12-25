@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.7";
+const VERSION = "2.10.8";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -5369,7 +5369,7 @@ perProvider.push({ P, rec });
 for (const it of rec.items) flat.push({ key: rec.provider, ref: P.itemRef(it), it });
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
-const cols = Math.max(1, Number(dlOpts.gridCols) || 5);
+const cols = Math.max(1, Number(dlOpts.gridCols) || 1); // default vertikal (turun)
 const colw = Math.floor((process.stdout.columns || 80) / cols);
 if (cols > 1 && colw >= 12) { await mpRenderGrid(flat, dlOpts, cols, colw); }
 else {
@@ -5523,7 +5523,8 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
 - --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
-- TTY: grid 5 kolom (flag --col N; --col 1 = vertikal lama) + thumbnail per item
+- TTY: default vertikal (turun, 1 kolom) + thumbnail per item;
+  --col N = grid menyamping N kolom (2-8) kalau mau layout lama
 - lihat LEGAL.md sebelum menggunakan`;
 }
 
