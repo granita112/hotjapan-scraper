@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.10";
+const VERSION = "2.10.11";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -693,6 +693,60 @@ if (r.blocked) s.lastBlock = Date.now();
 MIRROR_SCORE.set(dom, s);
 saveMirrorScore();
 }
+
+// ── CF clearance cache (cf_clearance) ───────────────────────────
+// cf_clearance terikat (bound) ke IP egress + User-Agent yang nge-solve
+// challenge (bukan bearer token; riset: Cloudflare docs). Reusable cuma
+// kalau IP & UA tetap. Disimpan per-host ke disk: headless launch SEKALI
+// per TTL, bukan tiap challenge. IP berubah (NAT) => cache auto stale,
+// jalan lagi headless (self-heal).
+const CLEARANCE_FILE = path.join(TMP_DIR, "cf-clearance.json");
+/** @type {Map<string, {c: string, ua: string, exp: number}>} */
+const CLEARANCE = new Map();
+let CLEARANCE_LOADED = false;
+function loadClearance() {
+if (CLEARANCE_LOADED) return;
+CLEARANCE_LOADED = true;
+try {
+const raw = JSON.parse(fs.readFileSync(CLEARANCE_FILE, "utf8"));
+const now = Date.now();
+for (const [k, v] of Object.entries(raw)) if (v.exp > now) CLEARANCE.set(k, v);
+} catch { }
+}
+function saveClearance() {
+try {
+const obj = Object.fromEntries(CLEARANCE);
+fs.writeFileSync(CLEARANCE_FILE + ".tmp", JSON.stringify(obj, null, 0));
+fs.renameSync(CLEARANCE_FILE + ".tmp", CLEARANCE_FILE);
+} catch { }
+}
+/** Clearance valid utk host (belum exp); null kalau belum ada/expired. */
+function getClearance(host) {
+loadClearance();
+const v = CLEARANCE.get(host);
+if (!v) return null;
+if (v.exp <= Date.now()) { CLEARANCE.delete(host); saveClearance(); return null; }
+return v;
+}
+/** Hapus clearance host (poisoned / mati). */
+function dropClearance(host) {
+if (CLEARANCE.delete(host.toLowerCase())) saveClearance();
+}
+/** Simpan clearance utk host; ttlMs = masa pakai (default 30m). */
+function setClearance(host, cookie, ua, ttlMs) {
+if (!cookie) return;
+loadClearance();
+CLEARANCE.set(host.toLowerCase(), { c: cookie, ua, exp: Date.now() + (ttlMs ?? 30 * 60 * 1000) });
+saveClearance();
+}
+/** TTL clearance dari expiry cookie cf_clearance di JAR (cap 6 jam, fallback 30m). */
+function clearanceTtlMs(host) {
+try {
+const c = JAR.m.get(`${host.toLowerCase()}|cf_clearance`);
+if (c && c.expires && c.expires > Date.now()) return Math.min(c.expires - Date.now(), 6 * 3600 * 1000);
+} catch { }
+return 30 * 60 * 1000;
+}
 /** @param {string} a @param {string} b @returns {number} */
 function mirrorScoreCmp(a, b) {
 const sa = MIRROR_SCORE.get(a), sb = MIRROR_SCORE.get(b);
@@ -807,14 +861,40 @@ JAR.clearHost(dom);
 PROXY?.mark(dom, false);
 recordMirror(dom, { fail: true, blocked: true });
 LOG.err(`${dom}: challenge (CF/JS) — coba proxy/fingerprint lain`);
-// headless fallback: browser ngerjain CF JS-challenge -> simpen cf_clearance
-// ke JAR, terus retry plain request mirror yang SAMA. Jalan pas beneran
-// kena challenge doang (nol tambahan latency di jalur normal). Butuh
-// puppeteer/playwright (opsional); kalau gak ada, lanjut rotasi mirror.
+// anti-CF-challenge: (1) coba cf_clearance cache dulu (murah, tanpa
+// headless), (2) miss/gagal -> headless sekali, simpan clearance ke
+// cache, retry. cf_clearance bound ke IP+UA: header retry di-pin ke UA
+// yang nge-solve. Jalan pas beneran kena challenge doang (nol latency
+// jalur normal). Butuh puppeteer/playwright (opsional); gak ada => rotasi.
 if (HEADLESS_MODE !== "off") {
+const ce = getClearance(dom);
+if (ce) {
+LOG.note(`${dom}: coba cf_clearance cache`);
+JAR.storeLines(url, ce.c.split("; ").filter(Boolean));
+const hCache = siteHeaders(lang, refUrl);
+hCache["User-Agent"] = ce.ua; // binding: UA yang nge-solve cache-nya
+let cacheOk = false;
+try {
+const rc = await req(url, { headers: hCache, redirect: "follow" }, 15000);
+if (rc.status === 200) {
+const tc = await rc.text();
+if (!looksChallenge(tc)) {
+lastMirror = dom;
+markMirrorOk(dom);
+PROXY?.mark(dom, true);
+recordMirror(dom, { ok: true });
+LOG.ok(`mirror: ${dom} (lolos via clearance cache)`);
+return tc;
+}
+cacheOk = true; // 200 tapi masih challenge = clearance mati/poisoned
+}
+} catch { }
+if (cacheOk) { dropClearance(dom); LOG.debug(`${dom}: clearance cache gak berlaku lagi, re-solve`); }
+}
 const hs = await westHeadless(url, refUrl);
 if (hs.ok) {
-LOG.note(`${dom}: challenge lolos via headless, retry plain request`);
+LOG.note(`${dom}: challenge lolos via headless, simpan clearance, retry`);
+setClearance(dom, JAR.header(url), getProfile().ua, clearanceTtlMs(dom));
 try {
 const r2 = await req(url, { headers: siteHeaders(lang, refUrl), redirect: "follow" }, 15000);
 if (r2.status === 200) {
@@ -6101,6 +6181,24 @@ check(jar.header("https://x.test/a").includes("s=1"), "cookie Secure dikirim via
 check(!jar.header("http://x.test/a").includes("s=1"), "cookie Secure ditolak via http");
 jar.storeLines("https://x.test/", ["dead=1; Max-Age=0"]);
 check(!jar.header("https://x.test/a").includes("dead"), "cookie expiry Max-Age=0");
+}
+
+{
+// cache cf_clearance: round-trip + expiry gating + drop (host key unik,
+// di-cleanup biar gak nyamporin cache riil)
+const host = "selftest-ms";
+dropClearance(host);
+setClearance(host, "cf_clearance=ABC; user_uuid=1", "TEST-UA", 60000);
+const g1 = getClearance(host);
+check(!!g1 && g1.c === "cf_clearance=ABC; user_uuid=1" && g1.ua === "TEST-UA", "cf-cache: set+get round-trip");
+setClearance(host, "cf_clearance=XYZ", "TEST-UA", 300);
+await sleep(400);
+check(getClearance(host) === null, "cf-cache: expired => null");
+setClearance(host, "cf_clearance=QWE", "TEST-UA", 60000);
+check(getClearance(host) !== null, "cf-cache: valid => ada");
+dropClearance(host);
+check(getClearance(host) === null, "cf-cache: drop => null");
+check(typeof clearanceTtlMs(host) === "number" && clearanceTtlMs(host) > 0, "cf-cache: clearanceTtlMs fallback positif");
 }
 
 {

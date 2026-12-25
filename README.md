@@ -293,6 +293,11 @@ matikan. Dipakai provider barat (rt/xv) **& missav (ms)**: pas mirror
 missav kena CF/JS-challenge, browser headless ngerjain challenge-nya,
 `cf_clearance` disimpan, terus request di-retry (jadi ms tetap balik
 item walau mirror-nya lagi block).
+`cf_clearance` (cookie yang bikin lolos CF) di-**cache ke disk** per host
+(ada di `TMP_DIR/cf-clearance.json`). Bound ke IP egress + User-Agent,
+jadi headless cuma launch **sekali per masa berlaku** clearance-nya —
+bukan tiap kali kena challenge. Kalau IP berubah (NAT cloud), cache
+auto stale dan di-re-solve lagi.
 
 Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
 mirror dipersist, jadi yang sehat & cepet didulumin terus.
