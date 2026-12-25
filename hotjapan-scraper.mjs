@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.4";
+const VERSION = "2.10.5";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -1699,7 +1699,7 @@ if (chafa) {
 const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
 const tmp = path.join(RUN_TMP, `thumb-${safeTag}.jpg`);
 fs.writeFileSync(tmp, img);
-execFileSync(chafa, ["-s", "48", tmp], { stdio: "inherit" });
+await new Promise((res) => { const c = spawn(chafa, ["-s", "48", tmp], { stdio: "inherit" }); c.on("close", res); c.on("error", res); });
 try { fs.unlinkSync(tmp); } catch { }
 }
 }
@@ -5170,7 +5170,7 @@ const seen = keys.map(() => new Set());
 const alive = keys.map(() => true);
 let first = true;
 for (let round = 1; round <= rounds; round++) {
-if (!alive.some(Boolean)) break;
+if (STOP || !alive.some(Boolean)) break; // Ctrl+C = stop scan
 for (let i = 0; i < keys.length; i++) {
 if (!alive[i]) continue;
 if (!first) await sleep(PAUSE);
@@ -5190,10 +5190,8 @@ rec.items.push(it);
 fresh++;
 }
 } catch (e) {
-if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
-rec.ok = false;
-rec.error = e?.message || String(e);
-alive[i] = false;
+if (e instanceof ScrapeError && e.code === "E_ABORT") { alive[i] = false; } // Ctrl+C: stop, item sebagian tetap dipake
+else { rec.ok = false; rec.error = e?.message || String(e); alive[i] = false; }
 }
 rec.total = rec.items.length;
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `+${fresh} (total ${rec.total})` : `gagal — ${rec.error}`}`);
@@ -5229,10 +5227,11 @@ for (const it of rec.items) {
 const ref = P.itemRef(it);
 flat.push({ key: rec.provider, ref });
 console.log(`${String(flat.length).padStart(3)} [${rec.provider}] ${ref}  ${it.title || it.slug || it.id || it.code || ""}`);
-await renderThumbUrl(it.thumb, ref, dlOpts); // kitty/chafa; -T & non-TTY otomatis lewati
+if (!STOP) await renderThumbUrl(it.thumb, ref, dlOpts); // skip sisa thumbnail setelah Ctrl+C
 }
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
+SIGINT_MODE = "prompt"; // Ctrl+C di picker = exit (sama kayak native)
 const picks = await pickNumbers(flat.length, "pilih nomor download (gabungan semua provider)");
 if (!picks.length) { LOG.note("keluar"); return; }
 SIGINT_MODE = "download";
