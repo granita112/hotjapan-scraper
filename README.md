@@ -239,6 +239,37 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
  warm-up + delay stealth, rotasi fingerprint, dan headless fallback
  nyala sendiri; `--proxy` opsional, `--headless off` matikan fallback.
 
+## Mode multi-provider `mp` (v2.10.0+)
+
+Satu command buat ngejalanin semua 6 provider sekaligus, atau ngetik
+manual target yang di-detect provider-nya otomatis:
+
+```sh
+node hotjapan-scraper.mjs mp search "kata" [--pages N] [-P kb,rt]
+node hotjapan-scraper.mjs mp list [page] [--pages N] [-P rt,xv]
+node hotjapan-scraper.mjs mp info <target|url>
+node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
+
+# tanpa subcommand di terminal = menu interaktif:
+node hotjapan-scraper.mjs mp
+```
+
+- `search`/`list` jalan **sekuen** di semua provider (state global
+singleton, nggak bisa paralel), jeda 1.5s antar provider. Hasil digabung
+dengan label provider: TSV `provider \t ref \t judul \t thumb` di non-TTY,
+JSON `{provider: "multi", results: [...]}` pake `-J`, dan daftar bernomor
++ pick download di TTY (pilih nomornya, download-nya dirute ke provider
+pemiliknya).
+- `info`/`dl` ngetes target manual: deteksi provider dari **host URL**
+(`redtube.com`→rt, `xvideos.com`→xv, `xhamster.com`→xh, `jsubindo.xyz`→js,
+`bokepi.tv`/`vidara.to`→bi, host mirror→kb) lalu heuristik bentuk
+(`xhABC…`→xh, angka→rt, kode alfanumerik→xv/js/bi/kb, slug→kb/bi/js/xh).
+Yang ambigu dicoba berurutan; `E_NOTFOUND`/`E_PARSE`/`E_NET`/`E_HTTP`
+= fall-through ke kandidat berikutnya, `E_BLOCKED`/`E_DEP` = stop.
+- `-P/--providers kb,rt` batasi subset provider; tanpa nilai = semua 6.
+- Flag download (`-o`, `-r`, `-w`, `-k`, dst) berlaku seperti di
+provider biasa; tiap provider tetap pake anti-block & DoH fallback-nya.
+
 ## Anti-block
 
 - `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)

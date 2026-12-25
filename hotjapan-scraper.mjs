@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.9.1";
+const VERSION = "2.10.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -5059,6 +5059,308 @@ async function cmdXv(pos, flags, opts) {
   }
 }
 
+// ── mode multi-provider (mp) ────────────────────────────────────────
+// Orkestrasi semua provider (kb/xh/js/bi/rt/xv) dalam satu command:
+// search/list "langsung semua provider" (sekuen, capture JSON per
+// provider, hasil digabung + label), dan info/dl via auto-detect
+// target -> provider (host URL atau heuristik bentuk; E_NOTFOUND =
+// fall-through ke kandidat berikutnya). Provider jalan SEKUENSIAL —
+// state global (STOP/CUR_CTL/JAR) singleton, nggak bisa paralel.
+
+const MP_ALL = ["kb", "xh", "js", "bi", "rt", "xv"];
+
+/** Registry multi-provider: fungsi native provider + validator bentuk
+ * (lempar ArgError kalau target bukan format provider itu).
+ * itemRef = target download dari sebuah item list/search. */
+const MP_PROVIDERS = {
+kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts, o), search: (q, p, o) => cmdKbSearch(q, p, o), list: (s, p, o) => cmdKbList(s, p, o) },
+xh: { label: "xhamster", itemRef: (i) => i.id || i.slug || "", validate: xhValidateTarget, info: cmdXhInfo, dl: cmdXhDl, search: cmdXhSearch, list: cmdXhList },
+js: { label: "jsubindo", itemRef: (i) => i.code || i.slug || "", validate: jsValidateTarget, info: cmdJsInfo, dl: cmdJsDl, search: cmdJsSearch, list: cmdJsList },
+bi: { label: "bokepi", itemRef: (i) => i.slug || i.id || "", validate: biValidateTarget, info: cmdBiInfo, dl: cmdBiDl, search: cmdBiSearch, list: cmdBiList },
+rt: { label: "redtube", itemRef: (i) => i.id || i.slug || "", validate: rtValidateTarget, info: cmdRtInfo, dl: cmdRtDl, search: cmdRtSearch, list: cmdRtList },
+xv: { label: "xvideos", itemRef: (i) => i.id || i.slug || "", validate: xvValidateTarget, info: cmdXvInfo, dl: cmdXvDl, search: cmdXvSearch, list: cmdXvList },
+};
+
+/** Parse --providers: kosong = semua 6, selain itu subset valid. */
+function mpParseProviders(spec) {
+if (!spec || !String(spec).trim()) return MP_ALL.slice();
+const ks = String(spec).split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+const bad = ks.filter((k) => !MP_PROVIDERS[k]);
+if (bad.length) throw new ArgError(`provider tidak dikenal: ${bad.join(", ")} (valid: ${MP_ALL.join(", ")})`);
+const seen = new Set();
+return ks.filter((k) => (seen.has(k) ? false : (seen.add(k), true)));
+}
+
+/** Kandidat provider terurut dari bentuk target: host URL paling kuat,
+ * lalu heuristik (id xh, angka, kode alfanumerik, slug). Ambiguitas
+ * diselesaikan runtime via fall-through E_NOTFOUND saat info/dl. */
+function mpDetectProvider(target) {
+const s = String(target).trim().toLowerCase();
+if (s.includes("redtube.com")) return ["rt"];
+if (s.includes("xvideos.com")) return ["xv"];
+if (s.includes("xhamster.com")) return ["xh"];
+if (s.includes("jsubindo.xyz")) return ["js"];
+if (s.includes("bokepi.tv") || s.includes("vidara.to")) return ["bi"];
+if (MIRRORS.some((m) => s.includes(m))) return ["kb"];
+if (/^xh[a-z0-9]{4,}$/.test(s) || /-xh[a-z0-9]+$/.test(s)) return ["xh"];
+if (/^\d{4,}$/.test(s)) return ["rt", "js"];
+if (/^[a-z0-9]{6,32}$/.test(s)) return ["xv", "js", "bi", "kb"];
+if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["kb", "bi", "js", "xh"];
+return MP_ALL.slice();
+}
+
+/** Jalankan fn sambil capture console.log. Provider mode-json nulis
+ * satu blob JSON (pretty, bisa multi-baris dalam satu log call);
+ * output non-JSON ("(tidak ada hasil)") -> parsed = null. */
+async function withCappedLog(fn) {
+const orig = console.log;
+const lines = [];
+console.log = (...a) => { lines.push(a.join(" ")); };
+try { await fn(); } finally { console.log = orig; }
+let parsed = null;
+for (const l of lines) {
+if (!l.trimStart().startsWith("{")) continue;
+try { parsed = JSON.parse(l); break; } catch { }
+}
+return { lines, parsed };
+}
+
+/** Jalanin search/list di semua provider (sekuen, jeda pendek antar
+ * provider). @returns {Array<{provider,label,ok,total?,items,error?}>} */
+async function mpRunAll(mode, arg, pages, keys, dlOpts) {
+const results = [];
+for (const key of keys) {
+const P = MP_PROVIDERS[key];
+const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat };
+let rec;
+try {
+const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, pages, popts) : P.list(arg, pages, popts));
+rec = { provider: key, label: P.label, ok: true, total: parsed?.total ?? parsed?.items?.length ?? 0, items: parsed?.items || [] };
+} catch (e) {
+if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
+rec = { provider: key, label: P.label, ok: false, error: e?.message || String(e), items: [] };
+}
+results.push(rec);
+if (LOG.verbose || isInteractive(dlOpts)) LOG.note(`mp ${mode} [${P.label}]: ${rec.ok ? `${rec.total} hasil` : `gagal — ${rec.error}`}`);
+if (key !== keys[keys.length - 1]) await sleep(1500);
+}
+return results;
+}
+
+/** Render hasil gabungan: -J = JSON satu blob; non-TTY = TSV dengan
+ * kolom provider; TTY = daftar bernomor per-group + pick download. */
+async function mpRenderAll(mode, arg, results, dlOpts) {
+const total = results.reduce((a, r) => a + (r.ok ? r.total : 0), 0);
+if (dlOpts.json) {
+console.log(JSON.stringify({ provider: "multi", kind: mode, query: mode === "search" ? arg : null, results, total }, null, 2));
+return;
+}
+if (!isInteractive(dlOpts)) {
+for (const rec of results) {
+if (!rec.ok) { console.log(`${rec.provider}\t-\t(gagal) ${rec.error}`); continue; }
+const P = MP_PROVIDERS[rec.provider];
+for (const it of rec.items) console.log(`${rec.provider}\t${P.itemRef(it)}\t${it.title || ""}\t${it.thumb || ""}`);
+}
+return;
+}
+const flat = [];
+for (const rec of results) {
+const P = MP_PROVIDERS[rec.provider];
+if (!rec.ok) { LOG.err(`[${P.label}] ${rec.error}`); continue; }
+if (!rec.items.length) { LOG.note(`[${P.label}] 0 hasil`); continue; }
+LOG.note(`── ${P.label} (${rec.items.length}) ──`);
+for (const it of rec.items) {
+flat.push({ key: rec.provider, ref: P.itemRef(it) });
+console.log(`${String(flat.length).padStart(3)} [${rec.provider}] ${P.itemRef(it)}  ${it.title || it.slug || it.id || it.code || ""}`);
+}
+}
+if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
+const picks = await pickNumbers(flat.length, "pilih nomor download (gabungan semua provider)");
+if (!picks.length) { LOG.note("keluar"); return; }
+SIGINT_MODE = "download";
+for (const n of picks) {
+if (STOP) break;
+const f = flat[n - 1];
+const P = MP_PROVIDERS[f.key];
+STOP = false; CUR_CTL = new AbortController();
+LOG.action(`[${P.label}] unduh ${f.ref}`);
+try {
+await P.dl([f.ref], dlOpts);
+} catch (e) {
+if (STOP || (e instanceof ScrapeError && e.code === "E_ABORT")) { LOG.err(`unduh ${f.ref} dihentikan (Ctrl+C)`); break; }
+LOG.err(`${f.ref}: ${e.message}`);
+} finally { CUR_CTL = null; }
+}
+}
+
+/** Unduh multi-provider: deteksi provider dari tiap target, coba
+ * kandidat berurutan. ArgError/E_NOTFOUND = bentuk/404 -> provider
+ * berikutnya; selain itu (E_ABORT/E_BLOCKED/E_DEP/E_NET/E_HTTP) stop. */
+async function mpDl(targets, dlOpts) {
+for (const t of targets) {
+if (STOP) break;
+const cands = mpDetectProvider(t);
+let done = false;
+let lastErr = null;
+for (const key of cands) {
+const P = MP_PROVIDERS[key];
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "download";
+LOG.note(`target ${t} -> coba ${P.label}`);
+try {
+await P.dl([t], dlOpts);
+done = true;
+break;
+} catch (e) {
+if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
+// ArgError / E_NOTFOUND / E_PARSE / E_NET / E_HTTP = "bukan video di
+// provider ini" (atau provider itu tak terjangkau di jaringan ini) ->
+// fall-through ke kandidat berikutnya. E_BLOCKED/E_DEP tetap fatal.
+if (e instanceof ArgError || (e instanceof ScrapeError && ["E_NOTFOUND", "E_PARSE", "E_NET", "E_HTTP"].includes(e.code))) {
+lastErr = e;
+LOG.note(`${P.label}: ${e.message.slice(0, 80)} — coba provider lain…`);
+continue;
+}
+throw e;
+} finally { CUR_CTL = null; }
+}
+if (!done) {
+const msgs = cands.map((k) => MP_PROVIDERS[k].label).join(", ");
+if (lastErr instanceof ScrapeError && lastErr.code === "E_PARSE") throw new ScrapeError(`target "${t}" tak cocok di provider: ${msgs} (halaman tak sesuai format: ${lastErr.message})`, "E_PARSE");
+throw new ScrapeError(`target "${t}" tak ditemukan di provider: ${msgs}`, "E_NOTFOUND");
+}
+}
+}
+
+/** Info multi-provider: deteksi + fall-through E_NOTFOUND. */
+async function mpInfo(target, dlOpts) {
+const cands = mpDetectProvider(target);
+let lastErr = null;
+for (const key of cands) {
+const P = MP_PROVIDERS[key];
+try {
+await P.info(target, dlOpts);
+return;
+} catch (e) {
+if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
+if (e instanceof ArgError || (e instanceof ScrapeError && ["E_NOTFOUND", "E_PARSE", "E_NET", "E_HTTP"].includes(e.code))) { lastErr = e; continue; }
+throw e;
+}
+}
+throw lastErr || new ScrapeError(`target "${target}" tak cocok dengan format provider mana pun`, "E_URL");
+}
+
+async function mpAskText(question) {
+const rl = createInterface({ input: process.stdin, output: process.stdout });
+try { return (await ask(rl, question)).trim(); } finally { rl.close(); }
+}
+
+/** Menu interaktif `mp` (tanpa subcommand, TTY): cari semua / list
+ * semua / input manual (auto-detect) / keluar; loop balik ke menu. */
+async function mpMenu(flags, dlOpts) {
+while (true) {
+SIGINT_MODE = "prompt";
+STOP = false;
+const ans = (await mpAskText("\nmultiprovider: 1) cari semua provider · 2) list terbaru semua · 3) manual target -> download · 4) manual target -> info · 5) keluar\npilih: ")).trim();
+const n = parseInt(ans, 10);
+if (!ans || n < 1 || n > 5) { LOG.note("keluar"); return; }
+try {
+if (n === 1) {
+const q = (await mpAskText("cari apa? (query): ")).trim();
+if (q) {
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
+let res;
+try { res = await mpRunAll("search", q, flags.pages ?? 0, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
+await mpRenderAll("search", q, res, dlOpts);
+}
+} else if (n === 2) {
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
+let res;
+try { res = await mpRunAll("list", 1, flags.pages ?? 0, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
+await mpRenderAll("list", 1, res, dlOpts);
+} else if (n === 3) {
+const t = (await mpAskText("target (URL/kode/ID; auto-detect provider): ")).trim();
+if (t) {
+STOP = false; SIGINT_MODE = "download";
+CUR_CTL = new AbortController();
+try { await mpDl([t], dlOpts); } catch (e) { if (e instanceof ScrapeError && e.code === "E_ABORT") { LOG.note("dihentikan"); } else LOG.err(`${t}: ${e.message}`); } finally { CUR_CTL = null; }
+}
+} else if (n === 4) {
+const t = (await mpAskText("target (URL/kode/ID; auto-detect provider): ")).trim();
+if (t) {
+try { await mpInfo(t, dlOpts); } catch (e) { if (e instanceof ScrapeError && e.code === "E_ABORT") { LOG.note("dihentikan"); } else LOG.err(`${t}: ${e.message}`); }
+}
+}
+} catch (e) {
+if (e instanceof ScrapeError && e.code === "E_ABORT") { LOG.note("kembali ke pilihan"); continue; }
+throw e;
+}
+}
+}
+
+function mpHelpText() {
+return `mode multiprovider (6 provider: kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos):
+node hotjapan-scraper.mjs mp search <query> [--pages N] [--providers P]
+node hotjapan-scraper.mjs mp list [page] [--pages N] [--providers P]
+node hotjapan-scraper.mjs mp info <target|url>
+node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
+
+- tanpa subcommand (TTY): menu — cari semua / list semua / input manual
+- search/list: sekuen di semua provider (state global singleton);
+ hasil gabungan + label provider; TTY = daftar nomor + pick download
+- info/dl: target URL/ID/kode auto-detect provider (host URL > heuristik
+ bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
+- --providers kb,rt subset provider; -J JSON gabung; -o DIR out
+- lihat LEGAL.md sebelum menggunakan`;
+}
+
+/** Dispatcher `mp <subcommand>`. */
+async function cmdMp(pos, flags, opts) {
+const sub = pos[0];
+const rest = pos.slice(1);
+if (!sub) {
+if (isInteractive(opts)) { await mpMenu(flags, opts); return; }
+console.log(mpHelpText());
+process.exitCode = 2;
+return;
+}
+switch (sub) {
+case "search": {
+if (!rest.length) throw new ArgError("mp search butuh query");
+const q = validateQuery(rest.join(" ").trim());
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
+let res;
+try { res = await mpRunAll("search", q, flags.pages ?? 0, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
+await mpRenderAll("search", q, res, opts);
+break;
+}
+case "list": {
+const num = rest.find((x) => /^\d+$/.test(x));
+const startPage = num ? parseInt(num, 10) : 1;
+if (startPage < 1) throw new ArgError("halaman minimal 1");
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
+let res;
+try { res = await mpRunAll("list", startPage, flags.pages ?? 0, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
+await mpRenderAll("list", startPage, res, opts);
+break;
+}
+case "info": {
+if (!rest.length) throw new ArgError("mp info butuh target");
+await mpInfo(rest[0], opts);
+break;
+}
+case "dl": {
+if (!rest.length) throw new ArgError("mp dl butuh target");
+STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "download";
+try { await mpDl(rest, opts); } finally { CUR_CTL = null; }
+break;
+}
+default: {
+console.log(mpHelpText());
+process.exitCode = 2;
+}
+}
+}
+
 function ask(rl, question) {
 return new Promise((resolve) => {
 let done = false;
@@ -5095,6 +5397,7 @@ dl: { type: "bool" },
 proxy: { type: "string" },
 warmup: { type: "bool" },
 stealth: { type: "choice", choices: ["low", "medium", "high"] },
+providers: { short: "P", type: "string" },
 headless: { type: "choice", choices: ["auto", "force", "off"] },
 help: { short: "h", type: "bool" },
 version: { short: "V", type: "bool" },
@@ -5957,6 +6260,35 @@ check(hr.ok === false && /engine tidak tersedia/.test(hr.reason || ""), "westHea
 } else { check(true, "westHeadless (engine ada; skip launch di selftest)"); }
 }
 
+// ── test multiprovider (mp): deteksi target, filter, capture ──
+{
+check(mpDetectProvider("https://www.redtube.com/302582651").join(",") === "rt", "mp URL redtube -> rt");
+check(mpDetectProvider("https://www.xvideos.com/video.hetmvdm0d28/x").join(",") === "xv", "mp URL xvideos -> xv");
+check(mpDetectProvider("https://xhamster.com/videos/foo-xhABC12").join(",") === "xh", "mp URL xhamster -> xh");
+check(mpDetectProvider("https://jsubindo.xyz/embed/abc123").join(",") === "js", "mp URL jsubindo -> js");
+check(mpDetectProvider("https://www.bokepi.tv/slug-apa/").join(",") === "bi", "mp URL bokepi -> bi");
+check(mpDetectProvider("https://missav.live/view/HSS-123/").join(",") === "kb", "mp URL mirror -> kb");
+check(mpDetectProvider("xhABC12").join(",") === "xh", "mp id xh -> xh");
+check(mpDetectProvider("302582651")[0] === "rt", "mp angka -> rt dulu");
+check(mpDetectProvider("hetmvdm0d28")[0] === "xv", "mp 11-char -> xv dulu");
+check(mpDetectProvider("HSS-123")[0] === "kb", "mp slug -> kb dulu");
+check(mpParseProviders("").join(",") === MP_ALL.join(","), "mp --providers kosong = semua");
+check(mpParseProviders("rt, xv").join(",") === "rt,xv", "mp --providers filter + dedup");
+let bad = false;
+try { mpParseProviders("zz"); } catch (e) { bad = e instanceof ArgError; }
+check(bad, "mp --providers key invalid -> ArgError");
+}
+{
+const cap = await withCappedLog(async () => { console.log(JSON.stringify({ total: 2, items: [1, 2] }, null, 2)); });
+check(cap.parsed && cap.parsed.items.length === 2, "withCappedLog capture JSON pretty");
+const cap2 = await withCappedLog(async () => { console.log("(tidak ada hasil)"); });
+check(cap2.parsed === null, "withCappedLog non-JSON -> null");
+check(MP_PROVIDERS.kb.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef kb = slug");
+check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp itemRef js = code");
+check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
+check(Object.keys(MP_PROVIDERS).length === 6, "mp registry 6 provider");
+}
+
 await selftestNet(check);
 
 console.log(failed ? `\n${failed} TEST GAGAL` : "\nSEMUA TEST LULUS");
@@ -5994,11 +6326,15 @@ commands:
  list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
  xv <sub> provider xvideos.com (barat; unduh video FULL):
  list [page] · search <q> · info <kode|path|url> · dl <kode|path|url> [--res WxH]
+ mp <sub> multi-provider (6 sekaligus: kb,xh,js,bi,rt,xv):
+ search <q> / list [page] gabung semua provider [--providers P];
+ info <t|url> / dl <t|url> auto-detect provider; tanpa sub = menu (TTY)
 
 flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
  -q --quiet       minimal output     -v --verbose   detail
  -J --json        output mesin       -D --dry-run   rencanakan saja
+ -P --providers P subset provider mode mp (default semua 6)
 
 flags download (search/dl):
  -l --lang en     bahasa mirror      -o --out DIR   direktori output
@@ -6186,6 +6522,10 @@ break;
 }
 case "xv": {
 await cmdXv(pos, flags, dlOpts);
+break;
+}
+case "mp": {
+await cmdMp(pos, flags, dlOpts);
 break;
 }
 default: {
