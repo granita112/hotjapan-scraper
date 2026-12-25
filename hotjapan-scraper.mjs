@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.5";
+const VERSION = "2.10.6";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -1704,6 +1704,46 @@ try { fs.unlinkSync(tmp); } catch { }
 }
 }
 
+/** Letak gambar di kolom grid (j*colw dari anchor): kitty = float di cursor
+ * (c=colw,d=gridH); chafa = capture + reflow baris (CR di buang, anchor ulang
+ * kiri-turun per baris). Kalau chafa output-nya protokol kitty (terminal
+ * supports), tulis apa adanya (float). Return tinggi baris terpakai. */
+async function placeGridImage(img, tag, width, height) {
+if (!img) return 0;
+if (KITTY === null) KITTY = kittyGraphics() || await kittyProbe();
+const safeTag = String(tag).replace(/[^a-z0-9-]/gi, "").slice(0, 32) || "img";
+if (KITTY) {
+const png = jpegToPng(img, safeTag);
+if (png) {
+emitKitty(png, true, width, height);
+return height;
+}
+}
+const chafa = chafaExe();
+if (!chafa) return 0;
+const tmp = path.join(RUN_TMP, `thumb-${safeTag}.jpg`);
+fs.writeFileSync(tmp, img);
+const out = await new Promise((res) => {
+const c = spawn(chafa, ["-s", String(width), tmp], { stdio: ["ignore", "pipe", "ignore"] });
+let b = "";
+c.stdout.on("data", (d) => b += d);
+c.on("close", () => res(b));
+c.on("error", () => res(""));
+});
+try { fs.unlinkSync(tmp); } catch { }
+const s2 = out.replace(/\r/g, "").replace(/\x1b\[\?25[lh]/g, "");
+if (s2.includes("\x1b_G")) { process.stdout.write(s2); return height; } // chafa pake protokol kitty
+const rows = s2.split("\n").map((r) => r.replace(/\x1b\[K/g, "")).filter((r, i, a) => !(r === "" && i === a.length - 1));
+if (!rows.length) return 0;
+let w = 0;
+for (let i = 0; i < rows.length; i++) {
+if (i > 0) process.stdout.write(`\x1b[${w}D\x1b[1B`); // anchor kiri + turun
+process.stdout.write(rows[i]);
+w = rows[i].replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*\x07/g, "").length;
+}
+return rows.length;
+}
+
 async function renderThumb(slug) {
 const img = await fetchThumb(slug);
 if (!img) return;
@@ -1907,11 +1947,12 @@ try { fs.unlinkSync(out); } catch { }
 return png;
 }
 
-function emitKitty(png, quiet = true) {
+function emitKitty(png, quiet = true, width = 48, height = null) {
 const b64 = png.toString("base64"), CH = 4096, n = Math.ceil(b64.length / CH);
+const dims = `c=${width}${height ? `,d=${height}` : ""}`;
 for (let i = 0; i < n; i++) {
 const m = i === n - 1 ? 0 : 1;
-const head = i === 0 ? `a=T,f=100,c=48,m=${m}${quiet ? ",q=2" : ""}` : `m=${m}${quiet ? ",q=2" : ""}`;
+const head = i === 0 ? `a=T,f=100,${dims},m=${m}${quiet ? ",q=2" : ""}` : `m=${m}${quiet ? ",q=2" : ""}`;
 process.stdout.write(`\x1b_G${head};${b64.slice(i * CH, (i + 1) * CH)}\x1b\\`);
 }
 }
@@ -5203,6 +5244,41 @@ return results;
 
 /** Render hasil gabungan: -J = JSON satu blob; non-TTY = TSV dengan
  * kolom provider; TTY = daftar bernomor per-group + pick download. */
+
+/** Tampilin hasil mp sebagai grid: N kolom menyamping, tiap baris = label +
+ * thumbnail kecil (lebar = col terminal / N). Nomor tetap row-major 1..total
+ * (sama dgn picker). */
+async function mpRenderGrid(flat, dlOpts, cols, colw) {
+const gridH = Math.max(3, Math.round((colw * 9) / 16)); // kotak gambar ~16:9
+const doThumbs = dlOpts.thumbs !== false;
+for (let g = 0; g < flat.length; g += cols) {
+const group = flat.slice(g, g + cols);
+const line = group.map((e, i) =>
+`${String(g + i + 1).padStart(3)} [${e.key}] ${e.it.title || e.ref || ""}`.slice(0, colw).padEnd(colw)).join("");
+console.log(line);
+if (!doThumbs) continue;
+const imgs = [];
+for (const e of group) {
+if (STOP) { imgs.push(null); continue; }
+let img = null;
+try { img = await fetchThumbUrl(e.it.thumb, null); } catch { img = null; }
+imgs.push(img);
+}
+if (!imgs.some(Boolean)) continue;
+let maxH = 0;
+for (let j = 0; j < imgs.length; j++) {
+if (STOP) break;
+if (!imgs[j]) continue;
+process.stdout.write("\x1b7"); // anchor = kiri-atas baris gambar
+if (j) process.stdout.write(`\x1b[${j * colw}C`);
+const h = await placeGridImage(imgs[j], flat[g + j].ref, colw, gridH);
+process.stdout.write("\x1b8"); // balik ke anchor (cursor gak nyasar)
+maxH = Math.max(maxH, h);
+}
+if (maxH) process.stdout.write(`\x1b[${maxH + 1}B`); // turun ke label baris berikutnya
+}
+}
+
 async function mpRenderAll(mode, arg, results, dlOpts) {
 const total = results.reduce((a, r) => a + (r.ok ? r.total : 0), 0);
 if (dlOpts.json) {
@@ -5218,19 +5294,30 @@ for (const it of rec.items) console.log(`${rec.provider}\t${P.itemRef(it)}\t${it
 return;
 }
 const flat = [];
+const perProvider = [];
 for (const rec of results) {
 const P = MP_PROVIDERS[rec.provider];
 if (!rec.ok) { LOG.err(`[${P.label}] ${rec.error}`); continue; }
 if (!rec.items.length) { LOG.note(`[${P.label}] 0 hasil`); continue; }
-LOG.note(`── ${P.label} (${rec.items.length}) ──`);
-for (const it of rec.items) {
-const ref = P.itemRef(it);
-flat.push({ key: rec.provider, ref });
-console.log(`${String(flat.length).padStart(3)} [${rec.provider}] ${ref}  ${it.title || it.slug || it.id || it.code || ""}`);
-if (!STOP) await renderThumbUrl(it.thumb, ref, dlOpts); // skip sisa thumbnail setelah Ctrl+C
-}
+perProvider.push({ P, rec });
+for (const it of rec.items) flat.push({ key: rec.provider, ref: P.itemRef(it), it });
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
+const cols = Math.max(1, Number(dlOpts.gridCols) || 5);
+const colw = Math.floor((process.stdout.columns || 80) / cols);
+if (cols > 1 && colw >= 12) { await mpRenderGrid(flat, dlOpts, cols, colw); }
+else {
+for (const { P, rec } of perProvider) {
+LOG.note(`── ${P.label} (${rec.items.length}) ──`);
+let n = 0;
+for (const it of rec.items) {
+n++;
+const idx = flat.length - rec.items.length + n; // nomor global row-major
+console.log(`${String(idx).padStart(3)} [${rec.provider}] ${P.itemRef(it)} ${it.title || it.slug || it.id || it.code || ""}`);
+if (!STOP) await renderThumbUrl(it.thumb, P.itemRef(it), dlOpts); // skip sisa thumbnail setelah Ctrl+C
+}
+}
+}
 SIGINT_MODE = "prompt"; // Ctrl+C di picker = exit (sama kayak native)
 const picks = await pickNumbers(flat.length, "pilih nomor download (gabungan semua provider)");
 if (!picks.length) { LOG.note("keluar"); return; }
@@ -5370,12 +5457,14 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
 - --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
+- TTY: grid 5 kolom (flag --col N; --col 1 = vertikal lama) + thumbnail per item
 - lihat LEGAL.md sebelum menggunakan`;
 }
 
 /** Dispatcher `mp <subcommand>`. */
 async function cmdMp(pos, flags, opts) {
 opts.thumbs = !flags["no-thumbs"];
+if (flags.col) opts.gridCols = flags.col;
 const sub = pos[0];
 const rest = pos.slice(1);
 if (!sub) {
@@ -5447,6 +5536,7 @@ cat: { short: "c", type: "string" },
 delay: { short: "d", type: "int", min: 0, max: 60000 },
 from: { short: "f", type: "string" },
 "no-thumbs": { short: "T", type: "bool" },
+"col": { type: "int", min: 1, max: 8 },
 resume: { short: "R", type: "bool" },
 "keep-ts": { short: "k", type: "bool" },
 fast: { short: "F", type: "bool" },
