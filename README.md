@@ -275,6 +275,9 @@ Yang ambigu dicoba berurutan; `E_NOTFOUND`/`E_PARSE`/`E_NET`/`E_HTTP`
 - `-P/--providers kb,rt` batasi subset provider; tanpa nilai = semua 7.
 - `--per N` batasi max video per provider (default tak terbatas); scan
  berhenti begitu semua provider mencapai cap-nya.
+- Output non-TTY (TSV) selalu nunjukin ketujuh provider: provider yang ok
+ tapi 0 item (mirror lagi down/diblok) muncul sebagai baris
+ `<provider>\t-\t(0 hasil)`, jadi gak "ilang" diam-diam dari hasil.
 - Flag download (`-o`, `-r`, `-w`, `-k`, dst) berlaku seperti di
 provider biasa; tiap provider tetap pake anti-block & DoH fallback-nya.
 
@@ -286,7 +289,10 @@ provider biasa; tiap provider tetap pake anti-block & DoH fallback-nya.
 - `--headless auto|force|off` — fallback browser headless pas kena
 JS-challenge (butuh `playwright` atau `puppeteer` terpasang; opsional).
 Default `auto` = dicoba otomatis kalau fetch plain diblokir; `off` =
-matikan.
+matikan. Dipakai provider barat (rt/xv) **& missav (ms)**: pas mirror
+missav kena CF/JS-challenge, browser headless ngerjain challenge-nya,
+`cf_clearance` disimpan, terus request di-retry (jadi ms tetap balik
+item walau mirror-nya lagi block).
 
 Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
 mirror dipersist, jadi yang sehat & cepet didulumin terus.

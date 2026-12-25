@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.9";
+const VERSION = "2.10.10";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -807,6 +807,32 @@ JAR.clearHost(dom);
 PROXY?.mark(dom, false);
 recordMirror(dom, { fail: true, blocked: true });
 LOG.err(`${dom}: challenge (CF/JS) — coba proxy/fingerprint lain`);
+// headless fallback: browser ngerjain CF JS-challenge -> simpen cf_clearance
+// ke JAR, terus retry plain request mirror yang SAMA. Jalan pas beneran
+// kena challenge doang (nol tambahan latency di jalur normal). Butuh
+// puppeteer/playwright (opsional); kalau gak ada, lanjut rotasi mirror.
+if (HEADLESS_MODE !== "off") {
+const hs = await westHeadless(url, refUrl);
+if (hs.ok) {
+LOG.note(`${dom}: challenge lolos via headless, retry plain request`);
+try {
+const r2 = await req(url, { headers: siteHeaders(lang, refUrl), redirect: "follow" }, 15000);
+if (r2.status === 200) {
+const text2 = await r2.text();
+if (!looksChallenge(text2)) {
+lastMirror = dom;
+markMirrorOk(dom);
+PROXY?.mark(dom, true);
+recordMirror(dom, { ok: true });
+LOG.ok(`mirror: ${dom} (lolos via headless)`);
+return text2;
+}
+}
+} catch { }
+} else {
+LOG.debug(`${dom}: headless gak bisa bantu (${hs.reason})`);
+}
+}
 continue;
 }
 lastMirror = dom;
@@ -4264,8 +4290,12 @@ cookiesFn = async () => (await eng.cookies()).map((c) => `${c.name}=${c.value}`)
 try {
 const pup = await import("puppeteer");
 const P = pup.default || pup;
-eng = await P.launch({ headless: true });
+eng = await P.launch({ headless: true, args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"] });
 page = await eng.newPage();
+// anti-detect: UA non-headless + matikan navigator.webdriver (CF detek
+// "HeadlessChrome"/webdriver). Jalan pas ms/west kena CF JS-challenge.
+try { await page.setUserAgent(getProfile().ua); } catch { }
+try { await page.evaluateOnNewDocument("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"); } catch { }
 cleanup = () => eng.close();
 cookiesFn = async () => (await eng.cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
 } catch (e2) {
@@ -4275,6 +4305,13 @@ return { ok: false, reason: `headless engine tidak tersedia (playwright/puppetee
 if (ref) { try { await page.goto(ref, { waitUntil: "domcontentloaded", timeout: 20000 }); } catch { } }
 await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
 try { await page.waitForLoadState("networkidle", { timeout: 20000 }); } catch { }
+// tunggu CF/JS challenge auto-resolve: cek tiap 2s s/d ~30s, henti saat
+// halaman bukan challenge lagi (cf_clearance terbit, title normal)
+for (let i = 0; i < 15; i++) {
+const sample = await page.content().catch(() => "");
+if (!looksChallenge(sample)) break;
+await sleep(2000);
+}
 const html = await page.content();
 const ck = cookiesFn ? await cookiesFn() : "";
 if (ck) { try { JAR.storeLines(url, ck.split("; ").filter(Boolean)); } catch { } }
@@ -5357,6 +5394,7 @@ if (!isInteractive(dlOpts)) {
 for (const rec of results) {
 if (!rec.ok) { console.log(`${rec.provider}\t-\t(gagal) ${rec.error}`); continue; }
 const P = MP_PROVIDERS[rec.provider];
+if (!rec.items.length) { console.log(`${rec.provider}\t-\t(0 hasil)`); continue; } // provider ok tapi 0 item (mirror down/diblok) tetap keliatan, gak silent
 for (const it of rec.items) console.log(`${rec.provider}\t${P.itemRef(it)}\t${it.title || ""}\t${it.thumb || ""}`);
 }
 return;
@@ -5742,7 +5780,7 @@ return s;
 
 async function detectDeps() {
 const ff = findExe("ffmpeg");
-let headless = "tidak ada (opsional; fallback headless rt/xv)";
+let headless = "tidak ada (opsional; fallback headless rt/xv & ms)";
 try { await import("puppeteer"); headless = "ada (puppeteer)"; } catch { try { await import("playwright"); headless = "ada (playwright)"; } catch { } }
 return {
 node: { version: process.version, ok: parseFloat(process.versions.node) >= 18 },
@@ -6592,7 +6630,8 @@ flags anti-block:
   low = default; medium = warm-up + delay 3s; high = warm-up + delay 5s
  --headless auto|force|off fallback browser headless pas
  kena JS-challenge (butuh playwright/puppeteer terpasang;
- default auto = coba otomatis)
+ default auto = coba otomatis) — dipakai provider barat rt/xv &
+ missav (ms) pas kena CF/JS challenge
  (flag di atas = provider Jepang; provider barat rt/xv auto-maks
  tanpa flag: warm-up + delay stealth + rotasi fingerprint + headless
  auto nyala sendiri; --proxy tetap opsional, --headless off = matikan)
