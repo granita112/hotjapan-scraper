@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.1";
+const VERSION = "2.10.2";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -2405,6 +2405,7 @@ async function cmdKbList(startPage, maxPages, opts) {
  for (let p = startPage; ; p++) {
  if (STOP) break;
  const drawn = p - startPage + 1;
+ let fresh = 0;
  if (maxPages > 0 && drawn > maxPages) break;
  if (maxPages === 0 && drawn > 100) break; // batas aman
  let r;
@@ -2420,12 +2421,13 @@ async function cmdKbList(startPage, maxPages, opts) {
  seen.add(c.slug);
  const item = { ...c, url: `https://${KB_HOST}/view/${c.slug}/` };
  items.push(item);
+ fresh++;
  if (interactive) await printProviderCard(items.length, item, opts);
  }
  pages++;
  if (STOP) break;
  const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
- if (cards.length < 24 || atCap) break; // halaman terakhir lebih pendek / cap
+ if (cards.length < 24 || atCap || (p > startPage && fresh === 0)) break; // halaman pendek / stagnan / cap
  await new Promise((x) => setTimeout(x, DELAY_MS));
  }
  } finally { CUR_CTL = null; }
@@ -5161,6 +5163,7 @@ async function mpRunAll(mode, arg, pages, keys, dlOpts) {
 const results = [];
 for (const key of keys) {
 const P = MP_PROVIDERS[key];
+if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]…`);
 const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat };
 let rec;
 try {
@@ -5171,7 +5174,7 @@ if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
 rec = { provider: key, label: P.label, ok: false, error: e?.message || String(e), items: [] };
 }
 results.push(rec);
-if (LOG.verbose || isInteractive(dlOpts)) LOG.note(`mp ${mode} [${P.label}]: ${rec.ok ? `${rec.total} hasil` : `gagal — ${rec.error}`}`);
+if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `${rec.total} hasil` : `gagal — ${rec.error}`}`);
 if (key !== keys[keys.length - 1]) await sleep(1500);
 }
 return results;
@@ -5300,13 +5303,13 @@ try { q = validateQuery(q); } catch (e) { q = ""; LOG.err(e.message); }
 if (q) {
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
 let res;
-try { res = await mpRunAll("search", q, flags.pages ?? 0, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
+try { res = await mpRunAll("search", q, flags.pages ?? 1, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
 await mpRenderAll("search", q, res, dlOpts);
 }
 } else if (n === 2) {
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
 let res;
-try { res = await mpRunAll("list", 1, flags.pages ?? 0, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
+try { res = await mpRunAll("list", 1, flags.pages ?? 1, mpParseProviders(flags.providers), dlOpts); } finally { CUR_CTL = null; }
 await mpRenderAll("list", 1, res, dlOpts);
 } else if (n === 3) {
 const t = (await mpAskText("target (URL/kode/ID; auto-detect provider): ")).trim();
@@ -5342,6 +5345,7 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 - info/dl: target URL/ID/kode auto-detect provider (host URL > heuristik
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
+- --pages N batas per provider (default 1; 0 = semua halaman s/d cap 100)
 - lihat LEGAL.md sebelum menggunakan`;
 }
 
@@ -5361,7 +5365,7 @@ if (!rest.length) throw new ArgError("mp search butuh query");
 const q = validateQuery(rest.join(" ").trim());
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
 let res;
-try { res = await mpRunAll("search", q, flags.pages ?? 0, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
+try { res = await mpRunAll("search", q, flags.pages ?? 1, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
 await mpRenderAll("search", q, res, opts);
 break;
 }
@@ -5371,7 +5375,7 @@ const startPage = num ? parseInt(num, 10) : 1;
 if (startPage < 1) throw new ArgError("halaman minimal 1");
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search";
 let res;
-try { res = await mpRunAll("list", startPage, flags.pages ?? 0, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
+try { res = await mpRunAll("list", startPage, flags.pages ?? 1, mpParseProviders(flags.providers), opts); } finally { CUR_CTL = null; }
 await mpRenderAll("list", startPage, res, opts);
 break;
 }
