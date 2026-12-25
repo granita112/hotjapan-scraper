@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.9.0";
+const VERSION = "2.9.1";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -4018,6 +4018,18 @@ let westUa = WEST_UA;
 /** Host yang sudah di-warm-up (stealth), sekali per host per run. */
 const westWarmed = new Set();
 
+/** Stealth auto-maks: jeda antar request metadata west (non-binary) per
+ * host; segmen/binary dilewati biar download tetap paralel. */
+let WEST_STEALTH_DELAY = 5000;
+const westLastFetch = new Map();
+function westThrottleWait(host, binary) {
+if (binary || TEST_NET) return 0;
+const last = westLastFetch.get(host) || 0;
+const gap = WEST_STEALTH_DELAY - (Date.now() - last);
+westLastFetch.set(host, Date.now());
+return gap > 0 ? gap : 0;
+}
+
 /** Rotasi fingerprint global + ganti UA west (dipanggil saat 403/429/challenge). */
 function westRotateFingerprint() {
 rotateFingerprint();
@@ -4207,11 +4219,16 @@ async function westFetch(url, opts = {}) {
 if (!TEST_NET) westAssertSafeUrl(url);
 const retries = opts.retries ?? 3;
 let lastErr;
+const u0 = new URL(url);
+// stealth auto-maks: jeda antar request metadata per host
+{
+const tw = westThrottleWait(u0.hostname, !!opts.binary);
+if (tw > 0) await sleep(tw);
+}
 for (let attempt = 0; attempt < retries; attempt++) {
 if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-const u0 = new URL(url);
-// warm-up (stealth): akses halaman ringan host dulu, sekali per host
-if (WARMUP && !westWarmed.has(u0.hostname)) {
+// warm-up (stealth auto): akses halaman ringan host dulu, sekali per host
+if (!westWarmed.has(u0.hostname)) {
 westWarmed.add(u0.hostname);
 try {
 const w = u0.origin + "/";
@@ -4509,6 +4526,10 @@ node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
  --res WxH pilih variant (default 720p; tersedia 240p-1080p)
 - token HLS diambil fresh dari halaman video tiap download (kadaluarsa)
 - fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
+- anti-block auto-maks (tanpa flag): deteksi WAF/antibot/challenge
+(E_BLOCKED), warm-up host + delay stealth, rotasi fingerprint, dan
+headless fallback (playwright/puppeteer) jalan otomatis; --proxy
+(opsional) buat rotasi IP; --headless off buat matikan fallback
 - -J/--json untuk output mesin; -o DIR out
 - lihat LEGAL.md sebelum menggunakan`;
 }
@@ -4835,9 +4856,11 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
 - target bisa kode polos (mis. otplfvk8f9b), path /video.<kode>/<slug>,
  atau URL lengkap
 - fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
-- anti-block: deteksi WAF/antibot/challenge (E_BLOCKED, hint proxy) + rotasi
- fingerprint; --proxy (pool undici) rotasi IP; --stealth/--warmup;
- --headless auto|force|off (playwright/puppeteer opsional) lolos JS-challenge
+- anti-block auto-maks (tanpa flag): deteksi WAF/antibot/challenge
+(E_BLOCKED), warm-up host + delay stealth, rotasi fingerprint, dan
+headless fallback (playwright/puppeteer) jalan otomatis; --proxy
+(opsional) buat rotasi IP; --headless off buat matikan fallback
+- -J/--json untuk output mesin; -o DIR out
 - -J/--json untuk output mesin; -o DIR out
 - lihat LEGAL.md sebelum menggunakan`;
 }
@@ -5915,6 +5938,16 @@ check(typeof westUa === "string" && westUa.startsWith("Mozilla/5.0"), "westRotat
 check(typeof acceptEncoding() === "string" && acceptEncoding().includes("gzip"), "westRotateFingerprint encoding valid");
 }
 {
+// stealth auto-maks: throttle metadata per host; binary & TEST_NET dilewati
+const d0 = WEST_STEALTH_DELAY;
+WEST_STEALTH_DELAY = 200;
+check(westThrottleWait("throttle-test.example", false) === 0, "westThrottle call pertama 0");
+const w2 = westThrottleWait("throttle-test.example", false);
+check(w2 > 0 && w2 <= 200, "westThrottle call kedua nunggu gap");
+check(westThrottleWait("throttle-test.example", true) === 0, "westThrottle binary skip");
+WEST_STEALTH_DELAY = d0;
+}
+{
 // headless: tanpa engine harus graceful (skip, bukan crash). Test hanya
 // saat kedua engine memang tak terpasang (launch browser nyata = lambat).
 const hasEng = await import("playwright").then(() => true, () => import("puppeteer").then(() => true, () => false));
@@ -5985,6 +6018,9 @@ flags anti-block:
  --headless auto|force|off fallback browser headless pas
  kena JS-challenge (butuh playwright/puppeteer terpasang;
  default auto = coba otomatis)
+ (flag di atas = provider Jepang; provider barat rt/xv auto-maks
+ tanpa flag: warm-up + delay stealth + rotasi fingerprint + headless
+ auto nyala sendiri; --proxy tetap opsional, --headless off = matikan)
 
 konfigurasi (env):
  HOTJAPAN_MIRRORS daftar host mirror (koma-dipisah)
@@ -6011,8 +6047,10 @@ catatan:
  segmen paralel -> ffmpeg lokal; --res WxH
  - rt/xv fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal
 
- - rt/xv anti-block: E_BLOCKED (WAF/antibot) + rotasi fingerprint +
- --proxy + --stealth/--warmup + --headless (playwright/puppeteer opsional) - lihat LEGAL.md sebelum menggunakan`);
+ - rt/xv anti-block auto-maks tanpa flag: E_BLOCKED (WAF/antibot) +
+ warm-up + delay stealth + rotasi fingerprint + headless fallback
+ (opsional); --proxy buat rotasi IP
+ - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
 const argv = process.argv.slice(2);

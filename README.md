@@ -195,13 +195,11 @@ node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
  `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
  sama kayak `kb`. Butuh `ffmpeg` terpasang.
 
-- Anti-block: respons WAF/antibot/JS-challenge (header `cf-mitigated`,
- marker "access denied" / "Just a moment...") dideteksi lalu dibuang
- `E_BLOCKED` + hint. Fingerprint (UA + Accept-Encoding) dirotasi otomatis
- pas kena blokir/429; HTTP 429 nahan `Retry-After`. Bisa ditambah
- `--proxy` (rotasi IP), `--stealth`/`--warmup` (pola request lebih
- manusiawi), dan `--headless auto|force|off` (playwright/puppeteer
- opsional) buat lolos JS-challenge. Detail di bagian Anti-block.
+- Anti-block auto-maks (tanpa flag): deteksi WAF/antibot/JS-challenge
+ (`E_BLOCKED` + hint), warm-up host + delay stealth, rotasi fingerprint,
+ dan headless fallback (playwright/puppeteer opsional) nyala sendiri.
+ `--proxy` (opsional) buat rotasi IP; `--headless off` buat matikan
+ fallback. Detail di bagian Anti-block.
 
 ## Provider xvideos.com (barat)
 
@@ -237,9 +235,9 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
  `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
  sama kayak `kb`. Butuh `ffmpeg` terpasang.
 
-- Anti-block: sama dengan `rt` — deteksi WAF/antibot/JS-challenge
- (`E_BLOCKED` + hint), rotasi fingerprint, patuh `Retry-After`, dan
- `--proxy` / `--stealth` / `--warmup` / `--headless` opsional.
+- Anti-block auto-maks (tanpa flag): sama dengan `rt` — deteksi blokir,
+ warm-up + delay stealth, rotasi fingerprint, dan headless fallback
+ nyala sendiri; `--proxy` opsional, `--headless off` matikan fallback.
 
 ## Anti-block
 
@@ -254,17 +252,18 @@ matikan.
 Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
 mirror dipersist, jadi yang sehat & cepet didulumin terus.
 
-**Provider barat (rt/xv)** numpang di layer yang sama, plus:
+**Provider barat (rt/xv)** anti-blocknya auto-maks tanpa flag —
+warm-up host, delay stealth antar request metadata, rotasi fingerprint,
+dan headless fallback nyala sendiri (flag `--stealth`/`--warmup` di atas
+untuk provider Jepang; `rt`/`xv` nggak perlu):
 
 - Deteksi respons WAF/antibot (header `cf-mitigated: challenge`, marker
-"access denied" / "Just a moment...") -> error `E_BLOCKED` dengan hint
-(proxy / fingerprint / headless).
+"access denied" / "Just a moment...") -> error `E_BLOCKED` dengan hint.
 - HTTP 429 nahan header `Retry-After` (bukan backoff buta), lalu rotasi
 fingerprint + tandai proxy bermasalah di pool.
-- `--proxy` memutar request `rt`/`xv` (termasuk segmen HLS) lewat pool
-undici yang sama (round-robin + cooldown).
-- `--warmup` + `--stealth high` = akses halaman host dulu + delay lebih
-panjang, pola request lebih manusiawi.
+- `--proxy` (opsional) memutar request `rt`/`xv` (termasuk segmen HLS)
+lewat pool undici yang sama (round-robin + cooldown); `--headless off`
+buat matikan fallback headless.
 - SSRF guard: URL m3u8/segmen dari halaman harus `https` + host publik
 (IP privat / `.local` / `.internal` ditolak).
 
