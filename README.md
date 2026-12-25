@@ -195,6 +195,14 @@ node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
  `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
  sama kayak `kb`. Butuh `ffmpeg` terpasang.
 
+- Anti-block: respons WAF/antibot/JS-challenge (header `cf-mitigated`,
+ marker "access denied" / "Just a moment...") dideteksi lalu dibuang
+ `E_BLOCKED` + hint. Fingerprint (UA + Accept-Encoding) dirotasi otomatis
+ pas kena blokir/429; HTTP 429 nahan `Retry-After`. Bisa ditambah
+ `--proxy` (rotasi IP), `--stealth`/`--warmup` (pola request lebih
+ manusiawi), dan `--headless auto|force|off` (playwright/puppeteer
+ opsional) buat lolos JS-challenge. Detail di bagian Anti-block.
+
 ## Provider xvideos.com (barat)
 
 Provider Barat/umum `xvideos.com` lewat subcommand `xv`. **Bisa unduh
@@ -229,14 +237,36 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
  `-k/--keep-ts` simpan segmen; `-J/--json` output mesin; validasi hasil
  sama kayak `kb`. Butuh `ffmpeg` terpasang.
 
+- Anti-block: sama dengan `rt` — deteksi WAF/antibot/JS-challenge
+ (`E_BLOCKED` + hint), rotasi fingerprint, patuh `Retry-After`, dan
+ `--proxy` / `--stealth` / `--warmup` / `--headless` opsional.
+
 ## Anti-block
 
 - `--proxy http://127.0.0.1:8080` — rotasi proxy (http/https/socks5)
 - `--stealth high` — warm-up + delay panjang biar nggak keliatan bot
 - `--warmup` — akses asset ringan dulu sebelum playlist
+- `--headless auto|force|off` — fallback browser headless pas kena
+JS-challenge (butuh `playwright` atau `puppeteer` terpasang; opsional).
+Default `auto` = dicoba otomatis kalau fetch plain diblokir; `off` =
+matikan.
 
 Fingerprint HTTP dirotasi otomatis pas kena 403/429/challenge. Skor tiap
 mirror dipersist, jadi yang sehat & cepet didulumin terus.
+
+**Provider barat (rt/xv)** numpang di layer yang sama, plus:
+
+- Deteksi respons WAF/antibot (header `cf-mitigated: challenge`, marker
+"access denied" / "Just a moment...") -> error `E_BLOCKED` dengan hint
+(proxy / fingerprint / headless).
+- HTTP 429 nahan header `Retry-After` (bukan backoff buta), lalu rotasi
+fingerprint + tandai proxy bermasalah di pool.
+- `--proxy` memutar request `rt`/`xv` (termasuk segmen HLS) lewat pool
+undici yang sama (round-robin + cooldown).
+- `--warmup` + `--stealth high` = akses halaman host dulu + delay lebih
+panjang, pola request lebih manusiawi.
+- SSRF guard: URL m3u8/segmen dari halaman harus `https` + host publik
+(IP privat / `.local` / `.internal` ditolak).
 
 ## Env (buat ganti target)
 
@@ -252,6 +282,8 @@ Default-nya udah diset, jadi kalau targetnya sama tinggal jalanin.
 
 - `ffmpeg` — buat mux mp4. Kalau nggak ada, outputnya .ts mentah.
 - `undici` — cuma kalau pake `--proxy`.
+- `playwright` atau `puppeteer` — cuma kalau pake `--headless`
+(fallback JS-challenge di `rt`/`xv`).
 - `chafa` — thumbnail di terminal non-kitty.
 
 Cek: `node hotjapan-scraper.mjs deps`.

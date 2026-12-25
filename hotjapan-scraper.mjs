@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.8.0";
+const VERSION = "2.9.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -365,6 +365,7 @@ it[k] = null;
 }
 /** @type {ProxyPool | null} */
 let PROXY = null;
+let HEADLESS_MODE = "auto";
 
 /**
  * Kesalahan dengan klasifikasi kode buat retry / fatal / exit.
@@ -372,7 +373,7 @@ let PROXY = null;
 class ScrapeError extends Error {
 /**
  * @param {string} message
- * @param {string} code E_ABORT|E_HTTP|E_NOTFOUND|E_GONE|E_NET|E_WRITE|E_MUX|E_URL
+ * @param {string} code E_ABORT|E_HTTP|E_NOTFOUND|E_GONE|E_NET|E_WRITE|E_MUX|E_URL|E_BLOCKED|E_DEP
  * @param {{status?: number, retryAfter?: number}} [d]
  */
 constructor(message, code, d = {}) {
@@ -3984,86 +3985,291 @@ const WEST_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (K
 const westDohCache = new Map();
 const westSinkholed = new Set();
 async function westDohResolve(host, { refresh = false } = {}) {
- if (!refresh && westDohCache.has(host)) return westDohCache.get(host);
- for (const ep of [
-  `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
-  `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`,
- ]) {
-  try {
-   const r = await fetch(ep, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(9000) });
-   const j = await r.json();
-   const a = (j.Answer || []).filter((x) => x.type === 1).map((x) => x.data);
-   if (a.length) { westDohCache.set(host, a); return a; }
-  } catch { }
- }
- return [];
+if (!refresh && westDohCache.has(host)) return westDohCache.get(host);
+for (const ep of [
+`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
+`https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`,
+]) {
+try {
+const r = await fetch(ep, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(9000) });
+const j = await r.json();
+const a = (j.Answer || []).filter((x) => x.type === 1).map((x) => x.data);
+if (a.length) { westDohCache.set(host, a); return a; }
+} catch { }
+}
+return [];
 }
 
 /** Tanda error yang mengindikasikan sinkhole / masalah jaringan lokal. */
 const WEST_NET_ERR = /does not match certificate|altnames|SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPROTO|timeout|socket hang up/i;
 
-/** Satu fetch node:https; useDoh = connect ke IP hasil DoH + SNI host. */
+// ── anti-block provider barat ─────────────────────────────────────
+// WAF/antibot ngadepi: (1) deteksi challenge/403/451 -> E_BLOCKED dgn hint
+// proxy, (2) rotasi fingerprint global (UA+Accept-Encoding) pas kena
+// blokir/429, (3) pool proxy PROXY (undici ProxyAgent, scope "cdn") saat
+// --proxy diset, (4) patuh Retry-After pada 429, (5) warm-up (WARMUP)
+// sebelum request inti, (6) headless fallback (playwright/puppeteer,
+// opsional) untuk JS-challenge. Host barat tidak terdaftar di MIRRORS /
+// CDN_HOSTS (SSRF guard lama), jadi proxy-nya via global fetch + dispatcher
+// sendiri, bukan lewat req().
+
+/** UA west mutable (rotasi saat block/429). */
+let westUa = WEST_UA;
+/** Host yang sudah di-warm-up (stealth), sekali per host per run. */
+const westWarmed = new Set();
+
+/** Rotasi fingerprint global + ganti UA west (dipanggil saat 403/429/challenge). */
+function westRotateFingerprint() {
+rotateFingerprint();
+westUa = getProfile().ua;
+}
+
+/** Alasan sebuah respons itu WAF/antibot/challenge; null = tidak diblokir. */
+function westBlockReason(status, headers, sample) {
+const h = {};
+for (const [k, v] of Object.entries(headers || {})) h[k.toLowerCase()] = Array.isArray(v) ? v.join(",") : String(v);
+if (h["cf-mitigated"] === "challenge") return "cf-mitigated: challenge";
+const srv = h["server"] || "";
+if ((status === 403 || status === 406 || status === 451) && /cloudfront|akamai|waf/i.test(srv)) return `WAF ${srv} (HTTP ${status})`;
+const t = String(sample || "");
+if (looksChallenge(t)) return "JS-challenge (CF/antibot)";
+if (/access denied|you are blocked|request has been blocked|blocked by (cloudflare|a web application)|unusual activity/i.test(t.slice(0, 5000))) return `HTTP ${status} (WAF/antibot)`;
+if (status === 451) return "HTTP 451 (blokir legal/regional)";
+return null;
+}
+
+/** Apakah hostname literal IP privat/lokal (SSRF). */
+function westIsPrivateIp(h) {
+if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(h)) return false;
+const o = h.split(".").map(Number);
+if (o.some((x) => x > 255)) return false;
+if (o[0] === 127 || o[0] === 10 || o[0] === 0) return true;
+if (o[0] === 169 && o[1] === 254) return true;
+if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+if (o[0] === 192 && o[1] === 168) return true;
+return false;
+}
+
+/** Proteksi SSRF ringan: URL hasil parse (master m3u8/segmen dari halaman)
+ * harus https + host publik (IP privat/.local/.internal ditolak). */
+function westAssertSafeUrl(url) {
+const u = new URL(url);
+if (u.protocol !== "https:") throw new ScrapeError(`skema tidak diizinkan untuk barat: ${u.protocol}`, "E_URL");
+const h = u.hostname.toLowerCase();
+if (westIsPrivateIp(h)) throw new ScrapeError(`host IP privat diblok: ${h}`, "E_URL");
+if (/^localhost$|(^|\.)local$|(^|\.)internal$|(^|\.)lan$/.test(h)) throw new ScrapeError(`host internal diblok: ${h}`, "E_URL");
+}
+
+/** Satu fetch node:http(s); useDoh = connect ke IP hasil DoH + SNI host. */
 async function westFetchOnce(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, maxRedirects = 5, binary = false, useDoh = false, ipIdx = 0 } = {}) {
- const u = new URL(url);
- const mod = await import("node:https");
- const h = {
-  "user-agent": WEST_UA,
-  "accept": binary ? "*/*" : "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-  "accept-language": "en-US,en;q=0.9",
-  ...(ref ? { "referer": ref } : {}),
-  ...headers,
- };
- let reqOpts;
- if (useDoh) {
-  const ips = await westDohResolve(u.hostname);
-  if (!ips.length) throw new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET");
-  const ip = ips[ipIdx % ips.length];
-  h.Host = u.hostname;
-  reqOpts = { host: ip, port: u.port || 443, servername: u.hostname, method, path: u.pathname + u.search, headers: h };
- } else {
-  reqOpts = { host: u.hostname, port: u.port || 443, method, path: u.pathname + u.search, headers: h };
- }
- return new Promise((resolve, reject) => {
-  const req = mod.request(reqOpts, (r) => {
-   if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
-    r.resume();
-    resolve(westFetch(new URL(r.headers.location, u).toString(), { method, headers, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary, useDoh, ipIdx }));
-    return;
-   }
-   const c = []; r.on("data", (d) => c.push(d));
-   r.on("end", () => {
-    const buf = Buffer.concat(c);
-    resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
-   });
-  });
-  req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
-  req.on("error", reject);
-  req.end();
- });
+if (!TEST_NET) westAssertSafeUrl(url);
+const u = new URL(url);
+const isHttps = u.protocol === "https:";
+const mod = await import(isHttps ? "node:https" : "node:http");
+const ck = JAR.header(url);
+const h = {
+"user-agent": westUa,
+"accept": binary ? "*/*" : "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+"accept-language": "en-US,en;q=0.9",
+"accept-encoding": acceptEncoding(),
+...(ck ? { cookie: ck } : {}),
+...(ref ? { "referer": ref } : {}),
+...headers,
+};
+let reqOpts;
+if (useDoh) {
+if (!isHttps) throw new ScrapeError("DoH hanya untuk https", "E_URL");
+const ips = await westDohResolve(u.hostname);
+if (!ips.length) throw new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET");
+const ip = ips[ipIdx % ips.length];
+h.Host = u.hostname;
+reqOpts = { host: ip, port: u.port || 443, servername: u.hostname, method, path: u.pathname + u.search, headers: h };
+} else {
+reqOpts = { host: u.hostname, port: u.port || (isHttps ? 443 : 80), method, path: u.pathname + u.search, headers: h };
+}
+return new Promise((resolve, reject) => {
+const req = mod.request(reqOpts, (r) => {
+if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+r.resume();
+resolve(westFetch(new URL(r.headers.location, u).toString(), { method, headers, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary, useDoh, ipIdx }));
+return;
+}
+const c = []; r.on("data", (d) => c.push(d));
+r.on("end", () => {
+const done = () => {
+const sc = r.headers["set-cookie"];
+if (Array.isArray(sc) && sc.length) { try { JAR.storeLines(u.href, sc); } catch { } }
+resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8"), proxyUrl: null });
+};
+let buf = Buffer.concat(c);
+const ce = String(r.headers["content-encoding"] || "").toLowerCase();
+if (!ce) { done(); return; }
+import("node:zlib").then((zlib) => {
+try {
+if (ce === "gzip" || ce === "x-gzip") buf = zlib.gunzipSync(buf);
+else if (ce === "br") buf = zlib.brotliDecompressSync(buf);
+else if (ce === "deflate") { try { buf = zlib.inflateSync(buf); } catch { buf = zlib.inflateRawSync(buf); } }
+} catch { }
+done();
+}).catch(() => done());
+});
+});
+req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+req.on("error", reject);
+req.end();
+});
 }
 
-/** westFetch + retry transient (429/5xx/timeout); fallback DoH kalau host
- * ke-sinkhole DNS lokal (deteksi dari error TLS/net, diingat per-host). */
+/** West fetch via global fetch + undici ProxyAgent (hanya saat --proxy
+ * diset). Pakai pool PROXY yang sama dengan provider lama (scope "cdn");
+ * credential proxy tidak bocor (ProxyPool). */
+async function westFetchProxy(url, { method = "GET", headers = {}, ref, timeoutMs = 30000, binary = false } = {}) {
+const mod = await loadUndici();
+if (mod === "no") throw new ScrapeError("proxy butuh undici (npm i undici)", "E_DEP");
+const picked = await PROXY.pick("cdn");
+const ck = JAR.header(url);
+const h = {
+"user-agent": westUa,
+"accept": binary ? "*/*" : "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+"accept-language": "en-US,en;q=0.9",
+"accept-encoding": acceptEncoding(),
+...(ck ? { cookie: ck } : {}),
+...(ref ? { "referer": ref } : {}),
+...headers,
+};
+const ctl = new AbortController();
+const onAbort = () => ctl.abort();
+const parent = CUR_CTL?.signal;
+if (parent) { if (parent.aborted) ctl.abort(); else parent.addEventListener("abort", onAbort, { once: true }); }
+const timer = setTimeout(() => ctl.abort(), timeoutMs);
+let res;
+try {
+res = await fetch(url, { method, headers: h, redirect: "follow", signal: ctl.signal, dispatcher: picked ? picked.agent : undefined });
+} finally {
+clearTimeout(timer);
+parent?.removeEventListener("abort", onAbort);
+}
+const buf = Buffer.from(await res.arrayBuffer());
+JAR.store(url, res.headers);
+const h2 = {};
+res.headers.forEach((v, k) => { h2[k] = v; });
+return { status: res.status, ok: res.status >= 200 && res.status < 300, url: res.url || url, headers: h2, buf, body: binary ? buf : buf.toString("utf8"), proxyUrl: picked ? picked.url : null };
+}
+
+/** Headless browser fallback (playwright|puppeteer; dependency opsional).
+ * Dipakai saat fetch plain kena JS-challenge: browser menyelesaikan
+ * challenge, hasilnya = html halaman + cookies (disimpan ke JAR global).
+ * @returns {Promise<{ok:boolean, html?:string, cookies?:string, reason?:string}>} */
+async function westHeadless(url, ref) {
+let eng = null, page = null;
+let cleanup = async () => { };
+let cookiesFn = null;
+try {
+try {
+const pw = await import("playwright");
+const launch = pw.chromium?.launch || pw.webkit?.launch || pw.firefox?.launch;
+if (!launch) throw new Error("playwright tanpa browser");
+eng = await launch({ headless: true });
+page = await eng.newPage();
+cleanup = () => eng.close();
+cookiesFn = async () => (await eng.cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
+} catch (e1) {
+try {
+const pup = await import("puppeteer");
+const P = pup.default || pup;
+eng = await P.launch({ headless: true });
+page = await eng.newPage();
+cleanup = () => eng.close();
+cookiesFn = async () => (await eng.cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
+} catch (e2) {
+return { ok: false, reason: `headless engine tidak tersedia (playwright/puppeteer): ${String(e2?.message || e2).slice(0, 90)}` };
+}
+}
+if (ref) { try { await page.goto(ref, { waitUntil: "domcontentloaded", timeout: 20000 }); } catch { } }
+await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+try { await page.waitForLoadState("networkidle", { timeout: 20000 }); } catch { }
+const html = await page.content();
+const ck = cookiesFn ? await cookiesFn() : "";
+if (ck) { try { JAR.storeLines(url, ck.split("; ").filter(Boolean)); } catch { } }
+return { ok: true, html, cookies: ck };
+} catch (e) {
+return { ok: false, reason: `headless gagal: ${String(e?.message || e).slice(0, 90)}` };
+} finally {
+try { await cleanup(); } catch { }
+}
+}
+
+/** westFetch: retry transient (429/5xx/timeout); fallback DoH kalau host
+ * ke-sinkhole DNS lokal (deteksi dari error TLS/net, diingat per-host);
+ * anti-block: proxy pool (PROXY), rotasi fingerprint, patuh Retry-After,
+ * deteksi WAF/antibot -> E_BLOCKED + headless fallback (jika engine ada). */
 async function westFetch(url, opts = {}) {
- const retries = opts.retries ?? 3;
- let lastErr;
- for (let attempt = 0; attempt < retries; attempt++) {
-  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-  const useDoh = opts.useDoh || westSinkholed.has(new URL(url).hostname);
-  try {
-   const r = await westFetchOnce(url, { ...opts, useDoh, ipIdx: attempt });
-   if (r.status === 429 || r.status >= 500) { lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP"); }
-   else return r;
-  } catch (e) {
-   lastErr = e;
-   if (!useDoh && WEST_NET_ERR.test(String(e?.message || e))) westSinkholed.add(new URL(url).hostname);
-  }
-  await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
- }
- if (lastErr instanceof ScrapeError) throw lastErr;
- throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+if (!TEST_NET) westAssertSafeUrl(url);
+const retries = opts.retries ?? 3;
+let lastErr;
+for (let attempt = 0; attempt < retries; attempt++) {
+if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+const u0 = new URL(url);
+// warm-up (stealth): akses halaman ringan host dulu, sekali per host
+if (WARMUP && !westWarmed.has(u0.hostname)) {
+westWarmed.add(u0.hostname);
+try {
+const w = u0.origin + "/";
+if (PROXY) await westFetchProxy(w, { timeoutMs: 15000 });
+else await westFetchOnce(w, { timeoutMs: 15000 });
+LOG.debug(`west ${u0.hostname}: warm-up ok`);
+} catch (e) { LOG.debug(`west ${u0.hostname}: warm-up gagal (${String(e?.message || e).slice(0, 60)})`); }
 }
-
+const useDoh = opts.useDoh || westSinkholed.has(u0.hostname);
+try {
+const r = PROXY
+? await westFetchProxy(url, { method: opts.method, headers: opts.headers, ref: opts.ref, timeoutMs: opts.timeoutMs, binary: opts.binary })
+: await westFetchOnce(url, { ...opts, useDoh, ipIdx: attempt });
+// deteksi WAF/antibot/challenge (4xx bermarker ATAU 200 isi challenge)
+const sample = typeof r.body === "string" ? r.body : (r.buf ? r.buf.toString("utf8", 0, 8000) : "");
+const reason = westBlockReason(r.status, r.headers, sample);
+if (reason) {
+westRotateFingerprint();
+if (r.proxyUrl) PROXY?.mark(r.proxyUrl, false);
+const isCdnHost = /rdtcdn|xvideos-cdn|cdn77|rncdn7/i.test(u0.hostname);
+if (!opts.binary && !isCdnHost && opts.headless !== false && HEADLESS_MODE !== "off") {
+const hs = await westHeadless(url, opts.ref);
+if (hs.ok) {
+LOG.err(`west ${u0.hostname}: blokir (${reason}) — lolos via headless; cookies disimpan`);
+return { status: 200, ok: true, url: u0.href, headers: {}, buf: Buffer.from(hs.html), body: hs.html, viaHeadless: true };
+}
+LOG.err(`west ${u0.hostname}: blokir (${reason}); headless: ${hs.reason}`);
+}
+throw new ScrapeError(
+`diblokir ${u0.hostname} (${reason}) — ${PROXY ? "coba proxy lain / tambah --proxy yang sehat" : "coba --proxy (WAF blokir IP/fingerprint Node)"}; headless: ${HEADLESS_MODE === "off" ? "off (aktifkan --headless auto/force)" : "dicoba, gagal"}`,
+"E_BLOCKED", { status: r.status });
+}
+if (r.status === 429) {
+const ra = parseRetryAfter(r.headers["retry-after"]);
+const wait = Math.min(Math.max(ra || 0, 5000 * (attempt + 1)), 90000);
+lastErr = new ScrapeError(`HTTP 429 ${url}`, "E_HTTP", { status: 429, retryAfter: ra });
+westRotateFingerprint();
+if (r.proxyUrl) PROXY?.mark(r.proxyUrl, false);
+LOG.err(`west ${u0.hostname}: rate-limit 429 (tunggu ${Math.round(wait / 1000)}s${ra ? ", patuh Retry-After" : ""})`);
+await sleep(wait);
+continue;
+}
+if (r.status >= 500) {
+lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, "E_HTTP", { status: r.status });
+if (r.proxyUrl) PROXY?.mark(r.proxyUrl, false);
+await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
+continue;
+}
+return r;
+} catch (e) {
+if (e instanceof ScrapeError && (e.code === "E_BLOCKED" || e.code === "E_ABORT" || e.code === "E_DEP")) throw e;
+lastErr = e;
+if (!PROXY && !useDoh && WEST_NET_ERR.test(String(e?.message || e))) westSinkholed.add(u0.hostname);
+}
+}
+if (lastErr instanceof ScrapeError) throw lastErr;
+throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
+}
 /** Unduh video full dari playlist HLS: segmen .ts diunduh paralel di Node
  * (westFetch, DoH-capable) -> file lokal -> ffmpeg concat -> .mp4 valid.
  * Playlist master (isi #EXT-X-STREAM-INF) dipecah dulu ke variant terbesar. */
@@ -4629,6 +4835,9 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
 - target bisa kode polos (mis. otplfvk8f9b), path /video.<kode>/<slug>,
  atau URL lengkap
 - fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
+- anti-block: deteksi WAF/antibot/challenge (E_BLOCKED, hint proxy) + rotasi
+ fingerprint; --proxy (pool undici) rotasi IP; --stealth/--warmup;
+ --headless auto|force|off (playwright/puppeteer opsional) lolos JS-challenge
 - -J/--json untuk output mesin; -o DIR out
 - lihat LEGAL.md sebelum menggunakan`;
 }
@@ -4863,6 +5072,7 @@ dl: { type: "bool" },
 proxy: { type: "string" },
 warmup: { type: "bool" },
 stealth: { type: "choice", choices: ["low", "medium", "high"] },
+headless: { type: "choice", choices: ["auto", "force", "off"] },
 help: { short: "h", type: "bool" },
 version: { short: "V", type: "bool" },
 selftest: { type: "bool" },
@@ -4982,8 +5192,8 @@ return s;
 
 async function detectDeps() {
 const ff = findExe("ffmpeg");
-let puppeteer = "tidak ada (opsional; tak dibutuhkan provider kingbokep)";
-try { await import("puppeteer"); puppeteer = "ada"; } catch { }
+let headless = "tidak ada (opsional; fallback headless rt/xv)";
+try { await import("puppeteer"); headless = "ada (puppeteer)"; } catch { try { await import("playwright"); headless = "ada (playwright)"; } catch { } }
 return {
 node: { version: process.version, ok: parseFloat(process.versions.node) >= 18 },
 platform: process.platform,
@@ -4993,7 +5203,7 @@ chafa: findExe("chafa") ? "ada" : "tidak ada (fallback thumbnail non-kitty)",
 kitty: kittyGraphics() ? "dideteksi (env)" : "belum tentu — diprobe saat render",
 tls: process.versions.openssl ?? "?",
 undici: process.versions.undici ?? "?",
-puppeteer,
+headless,
 };
 }
 
@@ -5007,7 +5217,7 @@ console.log(`chafa: ${d.chafa}`);
 console.log(`kitty graphics: ${d.kitty}`);
 console.log(`tls ${d.tls}`);
 console.log(`undici ${d.undici}`);
-console.log(`puppeteer ${d.puppeteer}`);
+console.log(`headless ${d.headless}`);
 if (!d.node.ok) process.exitCode = 1;
 }
 
@@ -5679,6 +5889,41 @@ check(mirrorHealth("unknown.test") === 0.5, "mirror health default 0.5");
 MIRROR_SCORE.clear();
 }
 
+// ── test anti-block west (rt/xv): deteksi blokir, SSRF, fingerprint ──
+{
+check(westBlockReason(200, { "cf-mitigated": "challenge" }, "x") === "cf-mitigated: challenge", "westBlockReason cf-mitigated");
+check(westBlockReason(403, { server: "CloudFront" }, "Access denied") !== null, "westBlockReason WAF CloudFront 403");
+check(westBlockReason(451, {}, "x") !== null, "westBlockReason 451 blokir regional");
+check(westBlockReason(200, {}, "Just a moment... cf-browser-verification") !== null, "westBlockReason JS-challenge CF");
+check(westBlockReason(403, { server: "nginx" }, "you are blocked, please try later") !== null, "westBlockReason marker antibot");
+check(westBlockReason(200, {}, "<html><body>video page</body></html>") === null, "westBlockReason normal -> null");
+check(westBlockReason(500, {}, "internal error") === null, "westBlockReason 5xx bukan blokir");
+}
+{
+check(westIsPrivateIp("127.0.0.1") && westIsPrivateIp("10.1.2.3") && westIsPrivateIp("192.168.0.1") && westIsPrivateIp("169.254.1.1"), "westIsPrivateIp privat true");
+check(!westIsPrivateIp("8.8.8.8") && !westIsPrivateIp("172.32.0.1") && !westIsPrivateIp("example.com") && !westIsPrivateIp("256.1.1.1"), "westIsPrivateIp publik false");
+for (const bad of ["http://x.com/", "https://10.0.0.1/a", "https://192.168.1.1/a", "https://127.0.0.1/a", "https://foo.local/a", "https://bar.internal/a"]) {
+let threw = false;
+try { westAssertSafeUrl(bad); } catch (e) { threw = e instanceof ScrapeError && e.code === "E_URL"; }
+check(threw, `westAssertSafeUrl tolak ${new URL(bad).host}`);
+}
+try { westAssertSafeUrl("https://www.redtube.com/x"); check(true, "westAssertSafeUrl host publik lolos"); } catch { check(false, "westAssertSafeUrl host publik lolos"); }
+}
+{
+westRotateFingerprint();
+check(typeof westUa === "string" && westUa.startsWith("Mozilla/5.0"), "westRotateFingerprint UA tetap browser");
+check(typeof acceptEncoding() === "string" && acceptEncoding().includes("gzip"), "westRotateFingerprint encoding valid");
+}
+{
+// headless: tanpa engine harus graceful (skip, bukan crash). Test hanya
+// saat kedua engine memang tak terpasang (launch browser nyata = lambat).
+const hasEng = await import("playwright").then(() => true, () => import("puppeteer").then(() => true, () => false));
+if (!hasEng) {
+const hr = await westHeadless("https://example.com/");
+check(hr.ok === false && /engine tidak tersedia/.test(hr.reason || ""), "westHeadless tanpa engine -> skip graceful");
+} else { check(true, "westHeadless (engine ada; skip launch di selftest)"); }
+}
+
 await selftestNet(check);
 
 console.log(failed ? `\n${failed} TEST GAGAL` : "\nSEMUA TEST LULUS");
@@ -5737,6 +5982,9 @@ flags anti-block:
  --warmup akses asset ringan dulu sebelum playlist (pola lebih manusiawi)
  --stealth low|medium|high tingkat stealth:
   low = default; medium = warm-up + delay 3s; high = warm-up + delay 5s
+ --headless auto|force|off fallback browser headless pas
+ kena JS-challenge (butuh playwright/puppeteer terpasang;
+ default auto = coba otomatis)
 
 konfigurasi (env):
  HOTJAPAN_MIRRORS daftar host mirror (koma-dipisah)
@@ -5762,7 +6010,9 @@ catatan:
  - xv unduh video FULL via master m3u8 xvideos.com (250p-1080p) ->
  segmen paralel -> ffmpeg lokal; --res WxH
  - rt/xv fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal
- - lihat LEGAL.md sebelum menggunakan`);
+
+ - rt/xv anti-block: E_BLOCKED (WAF/antibot) + rotasi fingerprint +
+ --proxy + --stealth/--warmup + --headless (playwright/puppeteer opsional) - lihat LEGAL.md sebelum menggunakan`);
 }
 async function main() {
 const argv = process.argv.slice(2);
@@ -5809,6 +6059,7 @@ WARMUP = true;
 DELAY_MS = Math.max(DELAY_MS, 5000);
 }
 if (flags.warmup) WARMUP = true;
+HEADLESS_MODE = flags.headless ?? "auto";
 if (flags.proxy) {
 const urls = String(flags.proxy).split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
 PROXY = new ProxyPool(urls);
