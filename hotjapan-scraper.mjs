@@ -60,7 +60,7 @@ async function loadUndici() {
  * @property {number} bytes
  */
 
-const VERSION = "2.10.2";
+const VERSION = "2.10.3";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -2448,7 +2448,7 @@ async function cmdKbList(startPage, maxPages, opts) {
  });
 }
 
-async function cmdKbSearch(query, maxPages, opts) {
+async function cmdKbSearch(query, maxPages, opts, startPage = 1) {
  const base = `https://${KB_HOST}`;
  const pageUrl = (p) => p <= 1
  ? `${base}/search/?keyword=${encodeURIComponent(query)}`
@@ -2459,9 +2459,9 @@ async function cmdKbSearch(query, maxPages, opts) {
  let pages = 0;
  if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
  try {
- for (let p = 1; ; p++) {
+ for (let p = startPage; ; p++) {
  if (STOP) break;
- const drawn = p;
+ const drawn = p - startPage + 1;
  if (maxPages > 0 && drawn > maxPages) break;
  if (maxPages === 0 && drawn > 100) break;
  let r;
@@ -2482,7 +2482,7 @@ async function cmdKbSearch(query, maxPages, opts) {
  }
  pages = p;
  if (STOP) break;
- if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+ if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
  const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
  if (cards.length < 24 || atCap || fresh === 0) break;
  await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -2937,7 +2937,7 @@ download: (it, o) => cmdXhDl([it.url], o),
 });
 }
 
-async function cmdXhSearch(query, maxPages, opts) {
+async function cmdXhSearch(query, maxPages, opts, startPage = 1) {
 const base = `https://${XH_HOST}`;
 const pageUrl = (p) => p <= 1
 ? `${base}/search/videos?k=${encodeURIComponent(query)}`
@@ -2948,9 +2948,9 @@ const seen = new Set();
 let pages = 0;
 if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
 try {
-for (let p = 1; ; p++) {
+for (let p = startPage; ; p++) {
 if (STOP) break;
-const drawn = p;
+const drawn = p - startPage + 1;
 if (maxPages > 0 && drawn > maxPages) break;
 if (maxPages === 0 && drawn > 100) break;
 let r;
@@ -2970,9 +2970,9 @@ if (interactive) await printProviderCard(items.length, c, opts);
 }
 pages = p;
 if (STOP) break;
-if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / halaman tak berubah
 const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
-if (atCap || (p > 1 && fresh === 0)) break;
+if (atCap || (p > startPage && fresh === 0)) break;
 await new Promise((x) => setTimeout(x, DELAY_MS));
 }
 } finally { CUR_CTL = null; }
@@ -3351,7 +3351,7 @@ async function cmdJsList(startPage, maxPages, opts) {
   });
 }
 
-async function cmdJsSearch(query, maxPages, opts) {
+async function cmdJsSearch(query, maxPages, opts, startPage = 1) {
   const base = `https://${JS_HOST}`;
   const pageUrl = (p) => p <= 1
     ? `${base}/search.php?s=${encodeURIComponent(query)}`
@@ -3362,9 +3362,9 @@ async function cmdJsSearch(query, maxPages, opts) {
   let pages = 0;
   if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
   try {
-    for (let p = 1; ; p++) {
+    for (let p = startPage; ; p++) {
       if (STOP) break;
-      const drawn = p;
+      const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
       if (maxPages === 0 && drawn > 100) break;
       let r;
@@ -3384,7 +3384,7 @@ async function cmdJsSearch(query, maxPages, opts) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
+      if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / search tak berpaginasi
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -3845,7 +3845,7 @@ async function cmdBiList(startPage, maxPages, opts) {
   });
 }
 
-async function cmdBiSearch(query, maxPages, opts) {
+async function cmdBiSearch(query, maxPages, opts, startPage = 1) {
   const base = `https://${BI_HOST}`;
   const pageUrl = (p) => p <= 1
     ? `${base}/?s=${encodeURIComponent(query)}`
@@ -3856,9 +3856,9 @@ async function cmdBiSearch(query, maxPages, opts) {
   let pages = 0;
   if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
   try {
-    for (let p = 1; ; p++) {
+    for (let p = startPage; ; p++) {
       if (STOP) break;
-      const drawn = p;
+      const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
       if (maxPages === 0 && drawn > 100) break;
       let r;
@@ -3878,7 +3878,7 @@ async function cmdBiSearch(query, maxPages, opts) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > 1 && fresh === 0)) break; // tak ada hasil / halaman tak berubah
+      if (!cards.length || (p > startPage && fresh === 0)) break; // tak ada hasil / halaman tak berubah
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -4615,7 +4615,7 @@ async function cmdRtList(startPage, maxPages, opts) {
   });
 }
 
-async function cmdRtSearch(query, maxPages, opts) {
+async function cmdRtSearch(query, maxPages, opts, startPage = 1) {
   const base = `https://${RT_HOST}`;
   const pageUrl = (p) => (p <= 1
     ? `${base}/?search=${encodeURIComponent(query)}`
@@ -4626,9 +4626,9 @@ async function cmdRtSearch(query, maxPages, opts) {
   let pages = 0;
   if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
   try {
-    for (let p = 1; ; p++) {
+    for (let p = startPage; ; p++) {
       if (STOP) break;
-      const drawn = p;
+      const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
       if (maxPages === 0 && drawn > 100) break;
       let r;
@@ -4648,7 +4648,7 @@ async function cmdRtSearch(query, maxPages, opts) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > 1 && fresh === 0)) break;
+      if (!cards.length || (p > startPage && fresh === 0)) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -4951,7 +4951,7 @@ async function cmdXvList(startPage, maxPages, opts) {
   });
 }
 
-async function cmdXvSearch(query, maxPages, opts) {
+async function cmdXvSearch(query, maxPages, opts, startPage = 1) {
   const base = `https://${XV_HOST}`;
   const pageUrl = (p) => (p <= 1
     ? `${base}/?k=${encodeURIComponent(query)}`
@@ -4962,9 +4962,9 @@ async function cmdXvSearch(query, maxPages, opts) {
   let pages = 0;
   if (interactive) { STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "search"; }
   try {
-    for (let p = 1; ; p++) {
+    for (let p = startPage; ; p++) {
       if (STOP) break;
-      const drawn = p;
+      const drawn = p - startPage + 1;
       if (maxPages > 0 && drawn > maxPages) break;
       if (maxPages === 0 && drawn > 100) break;
       let r;
@@ -4984,7 +4984,7 @@ async function cmdXvSearch(query, maxPages, opts) {
       }
       pages = p;
       if (STOP) break;
-      if (!cards.length || (p > 1 && fresh === 0)) break;
+      if (!cards.length || (p > startPage && fresh === 0)) break;
       const atCap = (maxPages > 0 && drawn >= maxPages) || (maxPages === 0 && drawn >= 100);
       if (atCap) break;
       await new Promise((x) => setTimeout(x, DELAY_MS));
@@ -5105,7 +5105,7 @@ const MP_ALL = ["kb", "xh", "js", "bi", "rt", "xv"];
  * (lempar ArgError kalau target bukan format provider itu).
  * itemRef = target download dari sebuah item list/search. */
 const MP_PROVIDERS = {
-kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts.map(validateSlug), o), search: (q, p, o) => cmdKbSearch(q, p, o), list: (s, p, o) => cmdKbList(s, p, o) },
+kb: { label: "kingbokep", itemRef: (i) => i.slug || i.id || "", validate: (t) => validateSlug(t), info: (t, o) => cmdKbInfo(t, o), dl: (ts, o) => cmdKbDl(ts.map(validateSlug), o), search: (q, p, o, sp) => cmdKbSearch(q, p, o, sp), list: (s, p, o) => cmdKbList(s, p, o) },
 xh: { label: "xhamster", itemRef: (i) => i.id || i.slug || "", validate: xhValidateTarget, info: cmdXhInfo, dl: cmdXhDl, search: cmdXhSearch, list: cmdXhList },
 js: { label: "jsubindo", itemRef: (i) => i.code || i.slug || "", validate: jsValidateTarget, info: cmdJsInfo, dl: cmdJsDl, search: cmdJsSearch, list: cmdJsList },
 bi: { label: "bokepi", itemRef: (i) => i.slug || i.id || "", validate: biValidateTarget, info: cmdBiInfo, dl: cmdBiDl, search: cmdBiSearch, list: cmdBiList },
@@ -5157,25 +5157,46 @@ try { parsed = JSON.parse(l); break; } catch { }
 return { lines, parsed };
 }
 
-/** Jalanin search/list di semua provider (sekuen, jeda pendek antar
- * provider). @returns {Array<{provider,label,ok,total?,items,error?}>} */
+/** Jalanin search/list di semua provider ROUND-ROBIN: round N = halaman N
+ * semua provider berurutan, jeda 2s tiap ganti provider. pages = jumlah
+ * round (0 = s/d cap 100). Provider berhenti dini saat halaman kosong/
+ * stagnan atau fetch-nya gagal. @returns {Array<{provider,label,ok,total,items,error?}>} */
 async function mpRunAll(mode, arg, pages, keys, dlOpts) {
-const results = [];
-for (const key of keys) {
-const P = MP_PROVIDERS[key];
-if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]…`);
+const PAUSE = 2000;
+const rounds = pages === 0 ? 100 : Math.max(1, pages);
+const results = keys.map((key) => ({ provider: key, label: MP_PROVIDERS[key].label, ok: true, total: 0, items: [], error: null }));
+const seen = keys.map(() => new Set());
+const alive = keys.map(() => true);
+let first = true;
+for (let round = 1; round <= rounds; round++) {
+if (!alive.some(Boolean)) break;
+for (let i = 0; i < keys.length; i++) {
+if (!alive[i]) continue;
+if (!first) await sleep(PAUSE);
+first = false;
+const key = keys[i], P = MP_PROVIDERS[key], rec = results[i];
+if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}] h${round}…`);
 const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat };
-let rec;
+let fresh = 0;
 try {
-const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, pages, popts) : P.list(arg, pages, popts));
-rec = { provider: key, label: P.label, ok: true, total: parsed?.total ?? parsed?.items?.length ?? 0, items: parsed?.items || [] };
+const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, round) : P.list(round, 1, popts));
+for (const it of parsed?.items || []) {
+const ref = P.itemRef(it);
+if (ref && seen[i].has(ref)) continue;
+if (ref) seen[i].add(ref);
+rec.items.push(it);
+fresh++;
+}
 } catch (e) {
 if (e instanceof ScrapeError && e.code === "E_ABORT") throw e;
-rec = { provider: key, label: P.label, ok: false, error: e?.message || String(e), items: [] };
+rec.ok = false;
+rec.error = e?.message || String(e);
+alive[i] = false;
 }
-results.push(rec);
-if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `${rec.total} hasil` : `gagal — ${rec.error}`}`);
-if (key !== keys[keys.length - 1]) await sleep(1500);
+rec.total = rec.items.length;
+if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `+${fresh} (total ${rec.total})` : `gagal — ${rec.error}`}`);
+if (rec.ok && fresh === 0) alive[i] = false; // halaman kosong / stagnan
+}
 }
 return results;
 }
@@ -5345,7 +5366,7 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 - info/dl: target URL/ID/kode auto-detect provider (host URL > heuristik
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
-- --pages N batas per provider (default 1; 0 = semua halaman s/d cap 100)
+- --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
 - lihat LEGAL.md sebelum menggunakan`;
 }
 
