@@ -4,6 +4,12 @@ Scraper HLS single-file pake Node.js. Unduh video dari playlist `.m3u8`,
 pilih resolusinya, terus di-mux ke mp4 via ffmpeg. Nggak pake dependency
 wajib — asalnya Node >= 18.
 
+> **18+ · tanggung jawab pengguna.** Tool ini ngehandle konten dewasa
+> (bokep / JAV). Dipasang **untuk pemakaian pribadi / riset**, bukan buat
+> redistribusi, komersialisasi, atau melanggar hak pihak ketiga. Kamu yang
+> bertanggung jawab penuh atas pemakaian dan atas kepatuhan sama ToS tiap
+> situs + hukum di yurisdiksimu. Gunakan dengan bijak.
+
 Jalan langsung:
 
 ```sh
