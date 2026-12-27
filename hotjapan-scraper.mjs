@@ -2,8 +2,10 @@
 
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { createInterface } from "node:readline";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 
@@ -15,7 +17,7 @@ async function loadUndici() {
 }
 
 
-const VERSION = "2.10.11";
+const VERSION = "2.11.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -322,6 +324,76 @@ fs.rmSync(dst, { force: true });
 fs.renameSync(src, dst);
 }
 
+// ── Agent keep-alive bersama: cekapa handshake TLS per permintaan (Node 18 mati keep-alive secara default) ──
+const KA_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16, keepAliveMsecs: 30000 });
+const KA_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16 });
+function kaAgent(protocol) {
+return String(protocol || "").startsWith("https") ? KA_HTTPS_AGENT : KA_HTTP_AGENT;
+}
+
+// ── Batas ukuran respons: server jahat tidak bisa memenuhi memori dengan body raksasa ──
+const MAX_HTML_BYTES = 32 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 512 * 1024 * 1024;
+const MAX_IMG_BYTES = 32 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
+
+// ── Tulis file sensitif (cookie clearance, skor mirror) dengan mode 0600 ──
+function writePrivateFile(file, data) {
+const tmp = file + ".tmp";
+try { fs.rmSync(tmp, { force: true }); } catch { }
+fs.writeFileSync(tmp, data, { mode: 0o600 });
+try { fs.renameSync(tmp, file); } catch {
+try { fs.copyFileSync(tmp, file); fs.rmSync(tmp, { force: true }); } catch { }
+}
+try { fs.chmodSync(file, 0o600); } catch { }
+}
+
+// ── Guard SSRF bersama: blokir skema non-HTTP, IP privat/loopback/CGNAT, dan hostname internal ──
+function isPrivateHost(h) {
+h = String(h || "").toLowerCase().replace(/^\[|\]$/g, "");
+if (h.includes(":")) return true;
+if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(h)) return false;
+if (westIsPrivateIp(h)) return true;
+const o = h.split(".").map(Number);
+if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true;
+return false;
+}
+function assertPublicHttpUrl(url) {
+if (TEST_NET) return;
+let u;
+try { u = new URL(String(url)); } catch { throw new ScrapeError(`URL tidak valid: ${url}`, "E_URL"); }
+if (u.protocol !== "http:" && u.protocol !== "https:") throw new ScrapeError(`skema tidak diizinkan: ${u.protocol}`, "E_URL");
+const h = u.hostname.toLowerCase();
+if (isPrivateHost(h)) throw new ScrapeError(`host IP privat/internal diblok: ${h}`, "E_URL");
+if (/^localhost$|(^|\.)local$|(^|\.)internal$|(^|\.)lan$|(^|\.)home$|(^|\.)corp$/.test(h)) throw new ScrapeError(`host internal diblok: ${h}`, "E_URL");
+}
+
+// ── Pembaca body berbatas: cek content-length lalu stream dengan penghitung ──
+async function readBodyCapped(res, capBytes) {
+if (!res) throw new ScrapeError("respons kosong", "E_NET");
+const cl = Number(res.headers?.get?.("content-length") || 0);
+if (cl > capBytes) throw new ScrapeError(`respons terlalu besar: content-length ${cl} > ${capBytes} bytes`, "E_NET");
+const reader = typeof res.body?.getReader === "function" ? res.body.getReader() : null;
+if (!reader) {
+const buf = Buffer.from(await res.arrayBuffer());
+if (buf.length > capBytes) throw new ScrapeError(`respons terlalu besar: ${buf.length} > ${capBytes} bytes`, "E_NET");
+return buf;
+}
+const chunks = [];
+let len = 0;
+for (;;) {
+const { done, value } = await reader.read();
+if (done) break;
+len += value.byteLength;
+if (len > capBytes) {
+try { await reader.cancel(); } catch { }
+throw new ScrapeError(`respons melebihi batas ${capBytes} bytes (kemungkinan server jahat)`, "E_NET");
+}
+chunks.push(Buffer.from(value));
+}
+return Buffer.concat(chunks);
+}
+
 async function req(url, opts = {}, timeoutMs = 20000) {
 assertAllowedTarget(url);
 const ctl = new AbortController();
@@ -349,7 +421,7 @@ JAR.store(url, res.headers);
 const h1 = new URL(url).hostname;
 const isCdn = CDN_HOSTS.some((d) => h1 === d || h1.endsWith("." + d));
 if (res.status === 200 && isCdn && (res.headers.get("content-type") || "").includes("text/html")) {
-const sample = await res.text();
+const sample = (await readBodyCapped(res, 1024 * 1024)).toString("utf8");
 if (looksChallenge(sample)) {
 PROXY?.mark(new URL(url).hostname, false);
 throw new ScrapeError("respons CDN mirip challenge (bukan media)", "E_NET");
@@ -390,7 +462,8 @@ if (r.status < 200 || r.status >= 300) {
 const e = new ScrapeError(`HTTP ${r.status}`, classifyHttp(r.status), { status: r.status, retryAfter: retryAfterMs(r) });
 throw e;
 }
-return { ok: true, status: r.status, retryAfter: retryAfterMs(r), buffer: Buffer.from(await r.arrayBuffer()) };
+const buffer = await readBodyCapped(r, kind === "image" ? MAX_IMG_BYTES : MAX_MEDIA_BYTES);
+return { ok: true, status: r.status, retryAfter: retryAfterMs(r), buffer };
 }
 
 function siteHeaders(lang, ref = null) {
@@ -496,6 +569,8 @@ let LAST_SEARCH_URL = null;
 const MIRROR_SCORE_FILE = path.join(TMP_DIR, "mirror-score.json");
 const MIRROR_SCORE = new Map();
 let MIRROR_SCORE_LOADED = false;
+let MIRROR_SCORE_DIRTY = false;
+let MIRROR_SCORE_FLUSH = null;
 function loadMirrorScore() {
 if (MIRROR_SCORE_LOADED) return;
 MIRROR_SCORE_LOADED = true;
@@ -504,13 +579,24 @@ const raw = JSON.parse(fs.readFileSync(MIRROR_SCORE_FILE, "utf8"));
 for (const [k, v] of Object.entries(raw)) MIRROR_SCORE.set(k, v);
 } catch { }
 }
-function saveMirrorScore() {
+function flushMirrorScoreNow() {
+MIRROR_SCORE_DIRTY = false;
+if (MIRROR_SCORE_FLUSH) { clearTimeout(MIRROR_SCORE_FLUSH); MIRROR_SCORE_FLUSH = null; }
 try {
 const obj = Object.fromEntries(MIRROR_SCORE);
-fs.writeFileSync(MIRROR_SCORE_FILE + ".tmp", JSON.stringify(obj, null, 0));
-fs.renameSync(MIRROR_SCORE_FILE + ".tmp", MIRROR_SCORE_FILE);
+writePrivateFile(MIRROR_SCORE_FILE, JSON.stringify(obj, null, 0));
 } catch { }
 }
+function saveMirrorScore() {
+MIRROR_SCORE_DIRTY = true;
+if (MIRROR_SCORE_FLUSH) return;
+MIRROR_SCORE_FLUSH = setTimeout(() => {
+MIRROR_SCORE_FLUSH = null;
+if (MIRROR_SCORE_DIRTY) flushMirrorScoreNow();
+}, 2000);
+if (typeof MIRROR_SCORE_FLUSH.unref === "function") MIRROR_SCORE_FLUSH.unref();
+}
+process.on("exit", () => { if (MIRROR_SCORE_DIRTY) flushMirrorScoreNow(); });
 function recordMirror(dom, r) {
 loadMirrorScore();
 const s = MIRROR_SCORE.get(dom) ?? { ok: 0, fail: 0, avgMs: 0, lastBlock: 0 };
@@ -541,8 +627,7 @@ for (const [k, v] of Object.entries(raw)) if (v.exp > now) CLEARANCE.set(k, v);
 function saveClearance() {
 try {
 const obj = Object.fromEntries(CLEARANCE);
-fs.writeFileSync(CLEARANCE_FILE + ".tmp", JSON.stringify(obj, null, 0));
-fs.renameSync(CLEARANCE_FILE + ".tmp", CLEARANCE_FILE);
+writePrivateFile(CLEARANCE_FILE, JSON.stringify(obj, null, 0));
 } catch { }
 }
 function getClearance(host) {
@@ -621,7 +706,6 @@ return [...first, ...ready, ...cooled];
 async function findMirror(slug, lang, ref = null) {
 const order = mirrorOrder();
 let attempts = 0;
-let t0 = Date.now();
 for (const dom of order) {
 if (STOP) return null;
 const url = `https://${dom}/${lang}/${slug}`;
@@ -629,6 +713,7 @@ const refUrl = ref && ref.includes(`//${dom}/`) ? ref : null;
 try {
 if (attempts++ > 0) await sleepJitter(250);
 if (STOP) return null;
+const t0 = Date.now();
 LOG.debug(`mirror: mencoba ${dom}`);
 const r = await req(url, { headers: siteHeaders(lang, refUrl), redirect: "follow" }, 15000);
 const elapsed = Date.now() - t0;
@@ -657,7 +742,7 @@ LOG.err(`${dom}: HTTP ${r.status}`);
 continue;
 }
 if (r.status !== 200) { LOG.err(`${dom}: HTTP ${r.status}`); recordMirror(dom, { fail: true }); continue; }
-const text = await r.text();
+const text = (await readBodyCapped(r, MAX_HTML_BYTES)).toString("utf8");
 const isChal = r.headers.get("cf-mitigated") === "challenge"
 || looksChallenge(text)
 || /captive|portal|login\?next=|__cf_chl/i.test(text.slice(0, 4000));
@@ -743,7 +828,7 @@ try {
 const t0 = Date.now();
 const r = await req(`https://d.surrit.com/${dom || "warmup"}/cover-t.jpg`, { headers: cdnHeaders("image") }, 8000);
 if (r.status === 200) {
-const buf = Buffer.from(await r.arrayBuffer());
+const buf = await readBodyCapped(r, MAX_IMG_BYTES);
 LOG.debug(`warm-up: ok ${buf.length} B (${Date.now() - t0}ms)`);
 }
 } catch {  }
@@ -793,12 +878,12 @@ for (let a = 0; a < 5; a++) {
 if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
 if (a) await sleep(pol.delayFor(a - 1));
 try {
-const r = await req(url, { headers: cdnHeaders("video") }, 20000);
-if (r.ok) {
-const text = await r.text();
-if (!text.trim()) throw new ScrapeError(`respons m3u8 kosong: ${url}`, "E_NET");
-return text;
-}
+	const r = await req(url, { headers: cdnHeaders("video") }, 20000);
+	if (r.ok) {
+	const text = (await readBodyCapped(r, MAX_PLAYLIST_BYTES)).toString("utf8");
+	if (!text.trim()) throw new ScrapeError(`respons m3u8 kosong: ${url}`, "E_NET");
+	return text;
+	}
 lastErr = new ScrapeError(`HTTP ${r.status} ${url}`, classifyHttp(r.status), { status: r.status, retryAfter: retryAfterMs(r) });
 if (r.status === 403 || r.status === 429) {
 rotateFingerprint();
@@ -852,13 +937,17 @@ return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
 async function resolveMedia(variantUrl) {
 assertCdnUrl(variantUrl);
 const parse = (text) => {
-const segs = []; let duration = 0;
-for (const raw of text.split("\n")) {
-const inline = raw.trim();
-if (inline.startsWith("#EXTINF:")) duration += parseFloat(inline.slice(8)) || 0;
-else if (inline && !inline.startsWith("#")) segs.push(inline);
-}
-return { segs, duration };
+const mp = parseMediaPlaylist(text);
+return {
+segs: mp.segs.map((s) => s.uri),
+duration: mp.duration,
+keys: mp.segs.map((s) => s.key),
+mediaSeq: mp.mediaSeq,
+map: mp.map,
+byteRange: mp.byteRange,
+hasEnd: mp.hasEnd,
+audioRenditions: mp.audioRenditions,
+};
 };
 await warmup(lastMirror);
 let mediaUrl = variantUrl;
@@ -868,7 +957,7 @@ mediaUrl = new URL(m.segs[0], variantUrl).href;
 assertCdnUrl(mediaUrl);
 m = parse(await fetchM3u8(mediaUrl));
 }
-return { mediaUrl, segs: m.segs, duration: m.duration };
+return { mediaUrl, segs: m.segs, duration: m.duration, keys: m.keys, mediaSeq: m.mediaSeq, map: m.map, byteRange: m.byteRange, hasEnd: m.hasEnd, audioRenditions: m.audioRenditions };
 }
 class Progress {
 constructor(total, cfg = {}) {
@@ -1179,6 +1268,12 @@ async function downloadHls(media, outBase, opts = {}) {
 const { mediaUrl, segs } = media;
 const total = segs.length;
 if (!total) throw new ScrapeError("playlist kosong (0 segmen)", "E_NET");
+// gagal-cepat untuk format yang tidak bisa diproses engine (F-01/F-02/F-03/F-19)
+hlsAssertDownloadable({
+map: media.map, byteRange: media.byteRange, hasEnd: media.hasEnd,
+segs: segs.map((uri, i) => ({ uri, key: media.keys?.[i] })),
+audioRenditions: media.audioRenditions ?? [],
+}, "missav");
 const tsPath = outBase + ".ts";
 const partPath = tsPath + ".part";
 const manifestPath = partPath + ".json";
@@ -1256,13 +1351,29 @@ const limiter = new AdaptiveLimiter(initial, maxW, { log: (m) => LOG.debug(m) })
 const retryQ = new RetryQueue();
 let cursor = startIndex, inflight = 0, pauseUntil = 0;
 
+const KEY_CACHE = new Map();
 async function fetchSegOnce(i) {
 const u = new URL(segs[i], mediaUrl).href;
 assertCdnUrl(u);
 try {
-const r = await cdnGet(u, "video", 30000);
-if (!r.buffer.length) throw new ScrapeError(`segment ${i} kosong`, "E_NET");
-return r.buffer;
+let buf = (await cdnGet(u, "video", 30000)).buffer;
+if (!buf.length) throw new ScrapeError(`segment ${i} kosong`, "E_NET");
+const k = media.keys?.[i];
+if (k && k.method === "AES-128") {
+let key = KEY_CACHE.get(k.uri);
+if (!key) {
+const ku = new URL(k.uri, mediaUrl).href;
+assertCdnUrl(ku);
+key = (await cdnGet(ku, "video", 30000)).buffer;
+if (!key || key.length !== 16) throw new ScrapeError(`kunci AES-128 tidak valid (harus 16 byte): ${k.uri}`, "E_DRM");
+KEY_CACHE.set(k.uri, key);
+}
+buf = hlsDecryptAes128(buf, key, hlsIvFor(k.iv, media.mediaSeq + i));
+} else if (k && k.method !== "NONE") {
+throw new ScrapeError(`segment ${i} terenkripsi ${k.method} yang tidak didukung (didukung: AES-128)`, "E_DRM");
+}
+if (!buf.length || buf[0] !== 0x47) throw new ScrapeError(`segment ${i} bukan MPEG-TS (sync 0x47)`, "E_NET");
+return buf;
 } catch (e) {
 if (e instanceof ScrapeError && e.message.indexOf(`segment ${i}`) !== 0) e.message = `segment ${i}: ${e.message}`;
 throw e;
@@ -1463,17 +1574,20 @@ async function kittyProbe() {
 if (!process.stdin.isTTY) return false;
 return new Promise((resolve) => {
 let done = false;
+let leftover = null;
 const finish = (v) => {
 if (done) return;
 done = true;
 try { process.stdin.setRawMode(false); } catch { }
 process.stdin.removeListener("data", onD);
+if (leftover && leftover.length) { try { process.stdin.unshift(leftover); } catch { } }
 process.stdin.pause();
 resolve(v);
 };
 const onD = (d) => {
-if (d.includes("_G")) finish(true);
-else if (d.includes("c")) finish(false);
+if (d.includes("_G")) { leftover = null; finish(true); }
+else if (d.includes("c")) { leftover = null; finish(false); }
+else leftover = leftover ? Buffer.concat([leftover, d]) : d;
 };
 try { process.stdin.setRawMode(true); } catch { return resolve(false); }
 process.stdin.resume();
@@ -1485,12 +1599,12 @@ setTimeout(() => finish(false), 400);
 
 async function fetchThumb(slug) {
 for (let a = 0; a < 2; a++) {
-try {
-const r = await req(`https://d.surrit.com/${slug}/cover-t.jpg`, { headers: cdnHeaders("image") }, 15000);
-if (r.ok) return Buffer.from(await r.arrayBuffer());
-if (r.status === 403) rotateFingerprint();
-if (r.status < 500 && r.status !== 429) return null;
-} catch { if (STOP) return null; }
+	try {
+	const r = await req(`https://d.surrit.com/${slug}/cover-t.jpg`, { headers: cdnHeaders("image") }, 15000);
+	if (r.ok) return await readBodyCapped(r, MAX_IMG_BYTES);
+	if (r.status === 403) rotateFingerprint();
+	if (r.status < 500 && r.status !== 429) return null;
+	} catch { if (STOP) return null; }
 if (a === 0) await sleep(200 + rnd(0, 300));
 }
 return null;
@@ -1572,28 +1686,30 @@ return buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).to
 
 async function fetchThumbUrl(url, ref = null) {
 if (!url || !/^https?:\/\//i.test(String(url))) return null;
+// guard SSRF: URL thumbnail berasal dari konten yang discrape — tolak host privat/internal
+try { assertPublicHttpUrl(String(url)); } catch (e) { LOG.debug(`thumbnail diblok guard: ${e.message}`); return null; }
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), 15000);
 const onAbort = () => ctl.abort();
 if (CUR_CTL) CUR_CTL.signal.addEventListener("abort", onAbort, { once: true });
 try {
-const r = await fetch(String(url), {
-redirect: "follow",
-signal: ctl.signal,
-headers: {
-"user-agent": UA_POOL[0].ua,
-"accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-"accept-language": "id-ID,id;q=0.9,en;q=0.8",
-...(ref ? { "referer": ref } : {}),
-},
-});
-if (!r.ok) return null;
-const buf = Buffer.from(await r.arrayBuffer());
-return looksLikeImage(buf) ? buf : null;
-} catch { return null; } finally {
-clearTimeout(timer);
-CUR_CTL?.signal.removeEventListener("abort", onAbort);
-}
+	const r = await fetch(String(url), {
+	redirect: "follow",
+	signal: ctl.signal,
+	headers: {
+	"user-agent": UA_POOL[0].ua,
+	"accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+	"accept-language": "id-ID,id;q=0.9,en;q=0.8",
+	...(ref ? { "referer": ref } : {}),
+	},
+	});
+	if (!r.ok) return null;
+	const buf = await readBodyCapped(r, MAX_IMG_BYTES);
+	return looksLikeImage(buf) ? buf : null;
+	} catch { return null; } finally {
+	clearTimeout(timer);
+	CUR_CTL?.signal.removeEventListener("abort", onAbort);
+	}
 }
 
 async function renderThumbUrl(url, tag = "img", opts = {}) {
@@ -1717,6 +1833,16 @@ if (STOP) break;
 const n = picks[i];
 const item = chosen[i];
 const id = item.id || item.slug || item.code || String(n);
+// kualitas di-resolve per item: item dengan set varian berbeda diberi tahu, bukan diam-dapat varian terdekat
+if (chosenRes && typeof cfg.getQualities === "function" && picks.length > 1) {
+try {
+const q = await cfg.getQualities(item, opts);
+const vals = (q || []).map((o) => String((o && typeof o === "object" ? o.value : o) ?? ""));
+if (vals.length && !vals.includes(String(chosenRes))) {
+LOG.warn(`${id}: resolusi ${chosenRes} tidak tersedia (tersedia: ${vals.join(", ")}) — pakai varian terdekat`);
+}
+} catch { }
+}
 LOG.action(`(${n}) ${id} — mulai download${chosenRes ? ` @ ${chosenRes}` : ""}`);
 try {
 await cfg.download(item, { ...opts, res: chosenRes });
@@ -2007,26 +2133,36 @@ async function kbFetch(url, { method = "GET", headers = {}, ref, timeoutMs = 300
  let target = url, lastErr;
  for (let attempt = 0; attempt < retries; attempt++) {
  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+ try { assertPublicHttpUrl(target); } catch (e) { throw new ScrapeError(`kb: ${e.message}`, e.code); }
  const u = new URL(target);
- const ips = await kbDohResolve(u.hostname, { refresh: attempt > 0 });
+ const ipsAll = await kbDohResolve(u.hostname, { refresh: attempt > 0 });
+ const ips = ipsAll.filter((ip) => !westIsPrivateIp(ip));
  if (!ips.length) { lastErr = new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET"); continue; }
  const ip = ips[attempt % ips.length];
- const mod = u.protocol === "http:" ? await import("node:http") : await import("node:https");
+ const mod = u.protocol === "http:" ? http : https;
  try {
- const res = await new Promise((resolve, reject) => {
- const req = mod.request({
- host: ip, port: u.port || (u.protocol === "http:" ? 80 : 443), servername: u.hostname,
- method, path: u.pathname + u.search,
- headers: { Host: u.hostname, "User-Agent": getProfile().ua,
- Accept: "text/html,application/json,*/*", "Accept-Language": "id-ID,id;q=0.9",
- ...(ref ? { Referer: ref, Origin: "https://" + u.hostname } : {}), ...headers },
- }, (r) => { const c = []; r.on("data", (d) => c.push(d)); r.on("end", () => resolve({ status: r.statusCode, headers: r.headers, buf: Buffer.concat(c) })); });
- req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
- req.on("error", reject);
- req.end();
- });
- if (res.status >= 300 && res.status < 400 && res.headers.location) { target = new URL(res.headers.location, u).toString(); continue; }
- return { status: res.status, ok: res.status >= 200 && res.status < 300, url: u.href, headers: res.headers, body: binary ? res.buf : res.buf.toString("utf8"), ip };
+  const cap = binary ? MAX_MEDIA_BYTES : MAX_HTML_BYTES;
+  const res = await new Promise((resolve, reject) => {
+  const req = mod.request({
+   host: ip, port: u.port || (u.protocol === "http:" ? 80 : 443), servername: u.hostname,
+   method, path: u.pathname + u.search, agent: kaAgent(u.protocol),
+   headers: { Host: u.hostname, "User-Agent": getProfile().ua,
+   Accept: "text/html,application/json,*/*", "Accept-Language": "id-ID,id;q=0.9",
+   ...(ref ? { Referer: ref, Origin: "https://" + u.hostname } : {}), ...headers },
+  }, (r) => {
+   if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
+    r.resume(); resolve({ redirect: new URL(r.headers.location, u).toString() }); return;
+   }
+   const c = []; let len = 0; let tooBig = false;
+   r.on("data", (d) => { len += d.length; if (len > cap) { tooBig = true; req.destroy(new Error(`respons > ${cap} bytes`)); return; } c.push(d); });
+   r.on("end", () => { if (tooBig) return; resolve({ status: r.statusCode, headers: r.headers, buf: Buffer.concat(c) }); });
+  });
+  req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+  req.on("error", reject);
+  req.end();
+  });
+  if (res.redirect) { target = res.redirect; continue; }
+  return { status: res.status, ok: res.status >= 200 && res.status < 300, url: u.href, headers: res.headers, body: binary ? res.buf : res.buf.toString("utf8"), ip };
  } catch (e) { lastErr = e; }
  }
  if (lastErr instanceof ScrapeError) throw lastErr;
@@ -2121,72 +2257,255 @@ function kbValidateVideoFile(filePath, opts = {}) {
  return true;
 }
 
+// ═══ Toolkit HLS bersama: dipakai engine kb / js / bi / west (dan sebagian oleh missav) ═══
+// Menutup temuan F-01 (EXT-X-KEY), F-02 (EXT-X-MAP/BYTERANGE), F-03 (EXT-X-MEDIA),
+// F-05 (resume via skip-if-exists), F-06 (satu engine, bukan 4 copy-paste),
+// F-19 (live), F-21 (validasi sync byte 0x47).
+
+function hlsParseAttrs(tag) {
+const out = {};
+const body = tag.slice(tag.indexOf(":") + 1);
+const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
+let m;
+while ((m = re.exec(body))) out[m[1].toUpperCase()] = m[2].replace(/^"|"$/g, "");
+return out;
+}
+function hlsParseKey(line) {
+const a = hlsParseAttrs(line);
+return { method: (a.METHOD || "NONE").toUpperCase(), uri: a.URI || null, iv: a.IV || null, keyformat: a.KEYFORMAT || "identity" };
+}
+function hlsParseMap(line) {
+const a = hlsParseAttrs(line);
+return { uri: a.URI || null, byterange: a.BYTERANGE || null };
+}
+
+// Parser media playlist: segmen + tag yang menentukan cara unduh.
+function parseMediaPlaylist(text) {
+const segs = [];
+let duration = 0, hasEnd = false, mediaSeq = 0, curKey = null, map = null, byteRange = false;
+const audioRenditions = [];
+for (const raw of String(text || "").split(/\r?\n/)) {
+const line = raw.trim();
+if (!line) continue;
+if (line.startsWith("#EXT-X-ENDLIST")) { hasEnd = true; continue; }
+if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) { mediaSeq = parseInt(line.slice(line.indexOf(":") + 1), 10) || 0; continue; }
+if (line.startsWith("#EXT-X-KEY:")) { curKey = hlsParseKey(line); continue; }
+if (line.startsWith("#EXT-X-MAP:")) { map = hlsParseMap(line); byteRange = true; continue; }
+if (line.startsWith("#EXT-X-BYTERANGE:")) { byteRange = true; continue; }
+if (line.startsWith("#EXT-X-MEDIA:")) {
+if (/TYPE=AUDIO/.test(line) && /URI="[^"]+"/.test(line)) audioRenditions.push(line);
+continue;
+}
+if (line.startsWith("#EXTINF:")) { duration += parseFloat(line.slice(8)) || 0; continue; }
+if (line.startsWith("#")) continue;
+segs.push({ uri: line, key: curKey });
+}
+return { segs, duration, hasEnd, mediaSeq, map, byteRange, audioRenditions };
+}
+
+// Parser variant master playlist (urut BANDWIDTH menurun).
+function hlsParseVariants(text, baseUrl) {
+const variants = [];
+let cur = {};
+for (const raw of String(text || "").split(/\r?\n/)) {
+const line = raw.trim();
+if (line.startsWith("#EXT-X-STREAM-INF")) {
+cur = { bw: parseInt(/BANDWIDTH=(\d+)/.exec(line)?.[1] ?? "0", 10), res: /RESOLUTION=(\d+x\d+)/.exec(line)?.[1] ?? "?" };
+} else if (line && !line.startsWith("#")) {
+cur.url = new URL(line, baseUrl).href;
+variants.push(cur);
+cur = {};
+}
+}
+variants.sort((a, b) => b.bw - a.bw);
+return variants;
+}
+
+// IV per segmen: dari atribut IV, atau nomor urut media (RFC 8216 4.3.2.4).
+function hlsIvFor(ivAttr, seqNo) {
+if (ivAttr) {
+let hex = String(ivAttr).replace(/^0x/i, "").replace(/[^0-9a-f]/gi, "");
+if (hex.length % 2) hex = "0" + hex;
+if (hex.length > 32) hex = hex.slice(-32);
+return Buffer.from(hex.padStart(32, "0"), "hex");
+}
+const iv = Buffer.alloc(16);
+iv.writeUInt32BE(seqNo >>> 0, 12);
+return iv;
+}
+
+// Dekripsi AES-128-CBC dengan fallback tanpa padding (beberapa packager tanpa PKCS7).
+function hlsDecryptAes128(buf, key, iv) {
+try {
+const d = crypto.createDecipheriv("aes-128-cbc", key, iv);
+return Buffer.concat([d.update(buf), d.final()]);
+} catch (e) {
+try {
+const d2 = crypto.createDecipheriv("aes-128-cbc", key, iv);
+d2.setAutoPadding(false);
+return Buffer.concat([d2.update(buf), d2.final()]);
+} catch { throw new ScrapeError(`dekripsi AES-128 gagal: ${e.message}`, "E_DRM"); }
+}
+}
+
+// Validasi pra-unduh: gagal cepat dengan pesan jelas, bukan file rusak senyap.
+function hlsAssertDownloadable(mp, label = "") {
+const tag = label ? ` (${label})` : "";
+if (mp.map) throw new ScrapeError(`playlist${tag} memakai EXT-X-MAP (segmen fMP4/CMAF) yang belum didukung engine unduh; dihentikan sebelum menghasilkan file rusak`, "E_FORMAT");
+if (mp.byteRange) throw new ScrapeError(`playlist${tag} memakai EXT-X-BYTERANGE yang belum didukung`, "E_FORMAT");
+if (!mp.hasEnd) throw new ScrapeError(`playlist${tag} live (tanpa EXT-X-ENDLIST) tidak didukung; hanya VOD`, "E_LIVE");
+for (const s of mp.segs) {
+const k = s.key;
+if (!k || k.method === "NONE") continue;
+if (k.method === "AES-128") continue;
+throw new ScrapeError(`playlist${tag} terenkripsi ${k.method} yang tidak didukung (didukung: AES-128)`, "E_DRM");
+}
+if (mp.audioRenditions.length) LOG.warn(`playlist${tag}: ${mp.audioRenditions.length} rendisi audio terpisah (EXT-X-MEDIA) — varian terpilih bisa jadi tanpa suara`);
+}
+
+// Unduh segmen ke .segs/: resume via skip-if-exists (sync byte 0x47), dekripsi AES-128,
+// validasi TS, retry 4x. Satu implementasi untuk semua provider.
+async function hlsSegmentDownload({ segDir, segUris, segKeys, mediaSeq = 0, workers = 8, quiet, fetchSeg, fetchKey = null }) {
+const total = segUris.length;
+fs.mkdirSync(segDir, { recursive: true });
+let idx = 0, lastPct = -25, resumed = 0;
+const t0 = Date.now();
+const failed = [];
+const segFile = (i) => path.join(segDir, String(i).padStart(5, "0") + ".ts");
+function cachedOk(i) {
+try {
+const st = fs.statSync(segFile(i));
+if (st.size < 1000) return false;
+const fd = fs.openSync(segFile(i), "r");
+const b = Buffer.alloc(1);
+fs.readSync(fd, b, 0, 1, 0);
+fs.closeSync(fd);
+return b[0] === 0x47;
+} catch { return false; }
+}
+function note() {
+const pct = Math.round((Math.min(idx, total) / total) * 100);
+if (!quiet && pct >= lastPct + 25) {
+lastPct = pct;
+LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+}
+}
+async function dlOne() {
+while (!STOP) {
+const i = idx++;
+if (i >= total) return;
+if (cachedOk(i)) { resumed++; note(); continue; }
+let ok = false;
+for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+if (STOP) break;
+try {
+let buf = await fetchSeg(segUris[i], i);
+if (!buf || !buf.length) throw new Error("segment kosong");
+if (buf.length < 1000) throw new Error("segment terlalu kecil");
+const k = segKeys?.[i];
+if (k && k.method === "AES-128" && fetchKey) {
+const key = await fetchKey(k.uri);
+buf = hlsDecryptAes128(buf, key, hlsIvFor(k.iv, mediaSeq + i));
+} else if (k && k.method !== "NONE" && k.method !== "AES-128") {
+throw new ScrapeError(`segment terenkripsi (${k.method}) tidak didukung`, "E_DRM");
+}
+if (!buf.length || buf[0] !== 0x47) throw new Error("segment bukan MPEG-TS (sync 0x47)");
+fs.writeFileSync(segFile(i), buf);
+ok = true;
+} catch { if (STOP) break; await sleep(400); }
+}
+if (!ok) failed.push(i + 1);
+note();
+}
+}
+await Promise.all(Array.from({ length: Math.max(1, workers) }, dlOne));
+return { failed, resumed };
+}
+
+// Mux .segs/ -> .mp4 via ffmpeg concat, dengan watchdog 600s dan kill saat Ctrl+C.
+async function hlsMuxSegments({ segDir, total, outBase, keepTs, quiet, label = "" }) {
+const listFile = path.join(segDir, "list.txt");
+fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
+const outMp4 = outBase + ".mp4";
+const tmpMp4 = outMp4 + ".part";
+const exe = findExe("ffmpeg") || "ffmpeg";
+const ff = spawn(exe, ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+let ferr = "";
+ff.stderr.on("data", (d) => (ferr += d.toString()));
+const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
+const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
+const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+clearTimeout(ffKill);
+clearInterval(ffStop);
+if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
+if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
+kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
+fs.renameSync(tmpMp4, outMp4);
+if (keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
+return outMp4;
+}
+
+// Orkestrator unduh HLS untuk provider berbasis segmen (kb/js/bi/west).
+// fetchText(url) -> teks playlist; fetchSeg(url, i) -> Buffer segmen; fetchKey(uri) -> Buffer kunci 16 byte.
+async function hlsCollectDownload({ playlistText = null, playlistUrl = null, fetchText = null, fetchSeg, outBase, opts = {}, label = "" }) {
+if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; m3u8 butuh ffmpeg", "E_DEP");
+let plUrl = String(playlistUrl || "");
+let pl = String(playlistText ?? "");
+if (!pl) {
+if (!fetchText) throw new ScrapeError("playlist tidak tersedia dan fetchText tidak diberikan", "E_PARSE");
+pl = await fetchText(plUrl);
+}
+if (pl.includes("#EXT-X-STREAM-INF")) {
+if (!fetchText) throw new ScrapeError("playlist master diterima tanpa fetchText untuk resolve variant", "E_PARSE");
+const variants = hlsParseVariants(pl, plUrl);
+if (!variants.length) throw new ScrapeError("master playlist tanpa variant", "E_PARSE");
+plUrl = variants[0].url;
+pl = await fetchText(plUrl);
+}
+const mp = parseMediaPlaylist(pl);
+hlsAssertDownloadable(mp, label);
+const segUris = mp.segs.map((s) => new URL(s.uri, plUrl).toString());
+const total = segUris.length;
+if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
+const segDir = outBase + ".segs";
+const keyCache = new Map();
+const fetchKey = async (uri) => {
+if (keyCache.has(uri)) return keyCache.get(uri);
+const key = await fetchSeg(new URL(uri, plUrl).toString(), -1);
+if (!key || key.length !== 16) throw new ScrapeError(`kunci AES-128 tidak valid (harus 16 byte): ${uri}`, "E_DRM");
+keyCache.set(uri, key);
+return key;
+};
+const { failed, resumed } = await hlsSegmentDownload({
+segDir, segUris,
+segKeys: mp.segs.map((s) => s.key),
+mediaSeq: mp.mediaSeq,
+workers: opts.workers,
+quiet: opts.quiet,
+fetchSeg,
+fetchKey: mp.segs.some((s) => s.key && s.key.method === "AES-128") ? fetchKey : null,
+});
+if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+if (resumed && !opts.quiet) LOG.note(`resume: ${resumed} segmen sudah ada di cache`);
+if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
+const outMp4 = await hlsMuxSegments({ segDir, total, outBase, keepTs: opts.keepTs, quiet: opts.quiet, label });
+const size = fs.statSync(outMp4).size;
+if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg${label ? `, ${label}` : ""})`);
+return outMp4;
+}
+
 async function kbDownloadHls(m3u8Url, outBase, opts = {}) {
- if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; m3u8 butuh ffmpeg", "E_DEP");
- const ref = `https://${KB_HOST}/`;
- let plUrl = m3u8Url;
- let pl = (await kbFetch(plUrl, { ref })).body;
- if (pl.includes("#EXT-X-STREAM-INF")) {
- const variants = [...pl.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)].map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
- if (variants.length) {
- variants.sort((a, b) => (Number((b.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0) - (Number((a.inf.match(/BANDWIDTH=(\d+)/) || [0])[1]) || 0));
- plUrl = new URL(variants[0].uri, plUrl).toString();
- pl = (await kbFetch(plUrl, { ref })).body;
- }
- }
- const segs = pl.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
- const total = segs.length;
- if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
- const segPaths = segs.map((s) => new URL(s, plUrl).toString());
- const segDir = outBase + ".segs";
- fs.mkdirSync(segDir, { recursive: true });
- const workers = opts.workers ?? 8;
- let idx = 0, lastPct = -25;
- const t0 = Date.now();
- const failed = [];
- async function dlOne() {
- while (!STOP) {
- const i = idx++;
- if (i >= total) return;
- const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
- let ok = false;
- for (let attempt = 0; attempt < 4 && !ok; attempt++) {
- if (STOP) break;
- try {
- const r = await kbFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
- if (!r.ok) throw new Error("HTTP " + r.status);
- if (!r.body || r.body.length < 1000) throw new Error("segment terlalu kecil");
- fs.writeFileSync(name, r.body);
- ok = true;
- } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
- }
- if (!ok) failed.push(i + 1);
- const pct = Math.round((Math.min(idx, total) / total) * 100);
- if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
- }
- }
- await Promise.all(Array.from({ length: workers }, dlOne));
- if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
- if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
- const listFile = path.join(segDir, "list.txt");
- fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
- const outMp4 = outBase + ".mp4";
- const tmpMp4 = outMp4 + ".part";
- const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
- let ferr = "";
- ff.stderr.on("data", (d) => (ferr += d.toString()));
- const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
- const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
- const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
- clearTimeout(ffKill); clearInterval(ffStop);
- if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
- if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
- kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
- fs.renameSync(tmpMp4, outMp4);
- if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
- const size = fs.statSync(outMp4).size;
- if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
- return outMp4;
+const ref = `https://${KB_HOST}/`;
+return hlsCollectDownload({
+playlistUrl: m3u8Url,
+fetchText: async (u) => (await kbFetch(u, { ref })).body,
+fetchSeg: async (u) => {
+const r = await kbFetch(u, { ref, timeoutMs: 60000, binary: true, retries: 1 });
+if (!r.ok) throw new Error("HTTP " + r.status);
+return r.body;
+},
+outBase, opts, label: "kb",
+});
 }
 
 function kbHelpText() {
@@ -2411,31 +2730,31 @@ async function cmdKb(pos, flags, opts) {
 
 
 const XH_HOST = "xhamster.com";
-const XH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 async function xhFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5 } = {}) {
-const u = new URL(url);
-const mod = await import("node:https");
-return new Promise((resolve, reject) => {
-const headers = {
-host: u.hostname, "user-agent": XH_UA,
-"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-"accept-language": "en-US,en;q=0.9",
-...(ref ? { "referer": ref } : {}),
-};
-const req = mod.request({ host: u.hostname, port: 443, path: u.pathname + u.search, method: "GET", headers }, (r) => {
-if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
-r.resume();
-resolve(xhFetch(new URL(r.headers.location, u).toString(), { ref, timeoutMs, maxRedirects: maxRedirects - 1 }));
-return;
-}
-const c = []; r.on("data", (d) => c.push(d));
-r.on("end", () => resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, body: Buffer.concat(c).toString("utf8") }));
-});
-req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
-req.on("error", reject);
-req.end();
-});
+	assertPublicHttpUrl(url);
+	const u = new URL(url);
+	return new Promise((resolve, reject) => {
+	const headers = {
+	host: u.hostname, "user-agent": getProfile().ua,
+	"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+	"accept-language": "en-US,en;q=0.9",
+	...(ref ? { "referer": ref } : {}),
+	};
+	const req = https.request({ host: u.hostname, port: 443, path: u.pathname + u.search, method: "GET", headers, agent: KA_HTTPS_AGENT }, (r) => {
+	if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
+	r.resume();
+	resolve(xhFetch(new URL(r.headers.location, u).toString(), { ref, timeoutMs, maxRedirects: maxRedirects - 1 }));
+	return;
+	}
+	const c = []; let len = 0;
+	r.on("data", (d) => { len += d.length; if (len > MAX_HTML_BYTES) { req.destroy(new Error(`respons > ${MAX_HTML_BYTES} bytes`)); return; } c.push(d); });
+	r.on("end", () => { if (len > MAX_HTML_BYTES) return; resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, body: Buffer.concat(c).toString("utf8") }); });
+	});
+	req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
+	req.on("error", reject);
+	req.end();
+	});
 }
 
 async function xhFetch(url, opts = {}) {
@@ -2614,10 +2933,21 @@ return singleQualityOptions({ res: current });
 async function xhDownloadHls(video, outBase, opts = {}) {
 if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh xh butuh ffmpeg", "E_DEP");
 const pick = await xhPickVariant(video.m3u8, opts.res);
+// gagal-cepat untuk live: ffmpeg akan menggantung tanpa ENDLIST (ditambah watchdog di bawah)
+{
+const r = await xhFetch(pick.variantUrl, { ref: `https://${XH_HOST}/` });
+if (r.ok) {
+const mp = parseMediaPlaylist(r.body);
+if (!mp.hasEnd) throw new ScrapeError("playlist xh live (tanpa EXT-X-ENDLIST) tidak didukung; hanya VOD", "E_LIVE");
+if (mp.audioRenditions.length) LOG.warn(`playlist xh: ${mp.audioRenditions.length} rendisi audio terpisah (EXT-X-MEDIA) — varian terpilih bisa jadi tanpa suara`);
+}
+}
 const outMp4 = outBase + ".mp4";
 const tmpMp4 = outMp4 + ".part";
-const UA_HDR = `Referer: https://${XH_HOST}/\r\nUser-Agent: ${XH_UA}\r\n`;
-const ff = spawn("ffmpeg", ["-y", "-user_agent", XH_UA, "-headers", UA_HDR, "-i", pick.variantUrl, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
+const xhUa = getProfile().ua;
+const UA_HDR = `Referer: https://${XH_HOST}/\r\nUser-Agent: ${xhUa}\r\n`;
+const exe = findExe("ffmpeg") || "ffmpeg";
+const ff = spawn(exe, ["-y", "-user_agent", xhUa, "-headers", UA_HDR, "-i", pick.variantUrl, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
 let ferr = "";
 let lastPct = -25;
 const durSec = video.duration;
@@ -2633,8 +2963,10 @@ if (pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}%`); }
 }
 }
 });
+const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
 const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
 const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
+clearTimeout(ffKill);
 clearInterval(ffStop);
 if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
 if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
@@ -2867,26 +3199,28 @@ process.exitCode = 2;
 
 
 const JS_HOST = "jsubindo.xyz";
-const JS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 async function jsFetchOnce(url, { ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
+  assertPublicHttpUrl(url);
   const u = new URL(url);
-  const mod = await import("node:https");
   return new Promise((resolve, reject) => {
     const headers = {
-      "user-agent": JS_UA,
+      "user-agent": getProfile().ua,
       "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
       "accept-language": "id-ID,id;q=0.9,en;q=0.8",
       ...(ref ? { "referer": ref } : {}),
     };
-    const req = mod.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: "GET", headers }, (r) => {
+    const cap = binary ? MAX_MEDIA_BYTES : MAX_HTML_BYTES;
+    const req = https.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: "GET", headers, agent: KA_HTTPS_AGENT }, (r) => {
       if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
         r.resume();
         resolve(jsFetch(new URL(r.headers.location, u).toString(), { ref, timeoutMs, maxRedirects: maxRedirects - 1, binary }));
         return;
       }
-      const c = []; r.on("data", (d) => c.push(d));
+      const c = []; let len = 0;
+      r.on("data", (d) => { len += d.length; if (len > cap) { req.destroy(new Error(`respons > ${cap} bytes`)); return; } c.push(d); });
       r.on("end", () => {
+        if (len > cap) return;
         const buf = Buffer.concat(c);
         resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
       });
@@ -2991,61 +3325,16 @@ async function jsVideo(target) {
 }
 
 async function jsDownloadHls(video, outBase, opts = {}) {
-  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh js butuh ffmpeg", "E_DEP");
-  const ref = video.pageUrl;
-  const segs = video.playlist.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-  const total = segs.length;
-  if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
-  const segPaths = segs.map((s) => new URL(s, video.playlistUrl).toString());
-  const segDir = outBase + ".segs";
-  fs.mkdirSync(segDir, { recursive: true });
-  const workers = opts.workers ?? 8;
-  let idx = 0, lastPct = -25;
-  const t0 = Date.now();
-  const failed = [];
-  async function dlOne() {
-    while (!STOP) {
-      const i = idx++;
-      if (i >= total) return;
-      const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
-      let ok = false;
-      for (let attempt = 0; attempt < 4 && !ok; attempt++) {
-        if (STOP) break;
-        try {
-          const r = await jsFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          if (!r.buf || r.buf.length < 1000) throw new Error("segment terlalu kecil");
-          fs.writeFileSync(name, r.buf);
-          ok = true;
-        } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
-      }
-      if (!ok) failed.push(i + 1);
-      const pct = Math.round((Math.min(idx, total) / total) * 100);
-      if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
-    }
-  }
-  await Promise.all(Array.from({ length: workers }, dlOne));
-  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
-  const listFile = path.join(segDir, "list.txt");
-  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
-  const outMp4 = outBase + ".mp4";
-  const tmpMp4 = outMp4 + ".part";
-  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
-  let ferr = "";
-  ff.stderr.on("data", (d) => (ferr += d.toString()));
-  const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
-  const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
-  const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
-  clearTimeout(ffKill); clearInterval(ffStop);
-  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
-  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
-  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
-  fs.renameSync(tmpMp4, outMp4);
-  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
-  const size = fs.statSync(outMp4).size;
-  if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
-  return outMp4;
+  return hlsCollectDownload({
+    playlistText: video.playlist,
+    playlistUrl: video.playlistUrl,
+    fetchSeg: async (u) => {
+      const r = await jsFetch(u, { ref: video.pageUrl, timeoutMs: 60000, binary: true, retries: 1 });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.buf;
+    },
+    outBase, opts, label: "js",
+  });
 }
 
 function jsHelpText() {
@@ -3258,21 +3547,21 @@ async function cmdJs(pos, flags, opts) {
 
 
 const BI_HOST = "www.bokepi.tv";
-const BI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 async function biFetchOnce(url, { method = "GET", headers = {}, body = null, ref, timeoutMs = 30000, maxRedirects = 5, binary = false } = {}) {
+  assertPublicHttpUrl(url);
   const u = new URL(url);
-  const mod = await import("node:https");
   return new Promise((resolve, reject) => {
     const h = {
-      "user-agent": BI_UA,
+      "user-agent": getProfile().ua,
       "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
       "accept-language": "id-ID,id;q=0.9,en;q=0.8",
       ...(ref ? { "referer": ref } : {}),
       ...headers,
     };
     if (body) h["content-length"] = String(Buffer.byteLength(body));
-    const req = mod.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method, headers: h }, (r) => {
+    const cap = binary ? MAX_MEDIA_BYTES : MAX_HTML_BYTES;
+    const req = https.request({ host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method, headers: h, agent: KA_HTTPS_AGENT }, (r) => {
       if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
         r.resume();
         const nextUrl = new URL(r.headers.location, u).toString();
@@ -3280,8 +3569,10 @@ async function biFetchOnce(url, { method = "GET", headers = {}, body = null, ref
         resolve(biFetch(nextUrl, { method: nextMethod, headers, body: nextMethod === "GET" ? null : body, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary }));
         return;
       }
-      const c = []; r.on("data", (d) => c.push(d));
+      const c = []; let len = 0;
+      r.on("data", (d) => { len += d.length; if (len > cap) { req.destroy(new Error(`respons > ${cap} bytes`)); return; } c.push(d); });
       r.on("end", () => {
+        if (len > cap) return;
         const buf = Buffer.concat(c);
         resolve({ status: r.statusCode, ok: r.statusCode >= 200 && r.statusCode < 300, url: u.href, headers: r.headers, buf, body: binary ? buf : buf.toString("utf8") });
       });
@@ -3444,62 +3735,17 @@ async function biPickVariant(masterUrl, res) {
 }
 
 async function biDownloadHls(video, outBase, opts = {}) {
-  if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduh bi butuh ffmpeg", "E_DEP");
   const pick = await biPickVariant(video.m3u8, opts.res);
-  const ref = "https://vidara.to/";
-  const segs = pick.playlist.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-  const total = segs.length;
-  if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
-  const segPaths = segs.map((s) => new URL(s, pick.variantUrl).toString());
-  const segDir = outBase + ".segs";
-  fs.mkdirSync(segDir, { recursive: true });
-  const workers = opts.workers ?? 8;
-  let idx = 0, lastPct = -25;
-  const t0 = Date.now();
-  const failed = [];
-  async function dlOne() {
-    while (!STOP) {
-      const i = idx++;
-      if (i >= total) return;
-      const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
-      let ok = false;
-      for (let attempt = 0; attempt < 4 && !ok; attempt++) {
-        if (STOP) break;
-        try {
-          const r = await biFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          if (!r.buf || r.buf.length < 1000) throw new Error("segment terlalu kecil");
-          fs.writeFileSync(name, r.buf);
-          ok = true;
-        } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
-      }
-      if (!ok) failed.push(i + 1);
-      const pct = Math.round((Math.min(idx, total) / total) * 100);
-      if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
-    }
-  }
-  await Promise.all(Array.from({ length: workers }, dlOne));
-  if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
-  if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",..." : ""})`, "E_NET");
-  const listFile = path.join(segDir, "list.txt");
-  fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
-  const outMp4 = outBase + ".mp4";
-  const tmpMp4 = outMp4 + ".part";
-  const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
-  let ferr = "";
-  ff.stderr.on("data", (d) => (ferr += d.toString()));
-  const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
-  const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
-  const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
-  clearTimeout(ffKill); clearInterval(ffStop);
-  if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
-  if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
-  kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
-  fs.renameSync(tmpMp4, outMp4);
-  if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
-  const size = fs.statSync(outMp4).size;
-  if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg, ${pick.label})`);
-  return outMp4;
+  return hlsCollectDownload({
+    playlistText: pick.playlist,
+    playlistUrl: pick.variantUrl,
+    fetchSeg: async (u) => {
+      const r = await biFetch(u, { ref: "https://vidara.to/", timeoutMs: 60000, binary: true, retries: 1 });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.buf;
+    },
+    outBase, opts, label: pick.label ? `bi ${pick.label}` : "bi",
+  });
 }
 
 function biHelpText() {
@@ -3808,7 +4054,7 @@ async function westFetchOnce(url, { method = "GET", headers = {}, ref, timeoutMs
 if (!TEST_NET) westAssertSafeUrl(url);
 const u = new URL(url);
 const isHttps = u.protocol === "https:";
-const mod = await import(isHttps ? "node:https" : "node:http");
+const mod = isHttps ? https : http;
 const ck = JAR.header(url);
 const h = {
 "user-agent": westUa,
@@ -3822,14 +4068,16 @@ const h = {
 let reqOpts;
 if (useDoh) {
 if (!isHttps) throw new ScrapeError("DoH hanya untuk https", "E_URL");
-const ips = await westDohResolve(u.hostname);
+const ipsAll = await westDohResolve(u.hostname);
+const ips = ipsAll.filter((ip) => !westIsPrivateIp(ip));
 if (!ips.length) throw new ScrapeError(`DoH: tak ada A record ${u.hostname}`, "E_NET");
 const ip = ips[ipIdx % ips.length];
 h.Host = u.hostname;
-reqOpts = { host: ip, port: u.port || 443, servername: u.hostname, method, path: u.pathname + u.search, headers: h };
+reqOpts = { host: ip, port: u.port || 443, servername: u.hostname, method, path: u.pathname + u.search, headers: h, agent: KA_HTTPS_AGENT };
 } else {
-reqOpts = { host: u.hostname, port: u.port || (isHttps ? 443 : 80), method, path: u.pathname + u.search, headers: h };
+reqOpts = { host: u.hostname, port: u.port || (isHttps ? 443 : 80), method, path: u.pathname + u.search, headers: h, agent: kaAgent(u.protocol) };
 }
+const cap = binary ? MAX_MEDIA_BYTES : MAX_HTML_BYTES;
 return new Promise((resolve, reject) => {
 const req = mod.request(reqOpts, (r) => {
 if ([301, 302, 303, 307, 308].includes(r.statusCode) && r.headers.location && maxRedirects > 0) {
@@ -3837,8 +4085,10 @@ r.resume();
 resolve(westFetch(new URL(r.headers.location, u).toString(), { method, headers, ref, timeoutMs, maxRedirects: maxRedirects - 1, binary, useDoh, ipIdx }));
 return;
 }
-const c = []; r.on("data", (d) => c.push(d));
+const c = []; let len = 0;
+r.on("data", (d) => { len += d.length; if (len > cap) { req.destroy(new Error(`respons > ${cap} bytes`)); return; } c.push(d); });
 r.on("end", () => {
+if (len > cap) return;
 const done = () => {
 const sc = r.headers["set-cookie"];
 if (Array.isArray(sc) && sc.length) { try { JAR.storeLines(u.href, sc); } catch { } }
@@ -3852,7 +4102,8 @@ try {
 if (ce === "gzip" || ce === "x-gzip") buf = zlib.gunzipSync(buf);
 else if (ce === "br") buf = zlib.brotliDecompressSync(buf);
 else if (ce === "deflate") { try { buf = zlib.inflateSync(buf); } catch { buf = zlib.inflateRawSync(buf); } }
-} catch { }
+if (buf.length > cap) throw new Error(`respons (dekompres) > ${cap} bytes`);
+} catch (e) { reject(e instanceof Error ? e : new Error(String(e))); return; }
 done();
 }).catch(() => done());
 });
@@ -3889,7 +4140,7 @@ res = await fetch(url, { method, headers: h, redirect: "follow", signal: ctl.sig
 clearTimeout(timer);
 parent?.removeEventListener("abort", onAbort);
 }
-const buf = Buffer.from(await res.arrayBuffer());
+const buf = await readBodyCapped(res, binary ? MAX_MEDIA_BYTES : MAX_HTML_BYTES);
 JAR.store(url, res.headers);
 const h2 = {};
 res.headers.forEach((v, k) => { h2[k] = v; });
@@ -4012,74 +4263,17 @@ if (lastErr instanceof ScrapeError) throw lastErr;
 throw new ScrapeError(`gagal fetch ${url}: ${lastErr?.message || lastErr}`, "E_NET");
 }
 async function westDownloadHls(playlistUrl, outBase, opts = {}) {
- if (!hasFfmpeg()) throw new ScrapeError("ffmpeg tidak tersedia; unduhan barat butuh ffmpeg", "E_DEP");
- const ref = opts.ref || "";
- let plUrl = playlistUrl;
- let pl = (await westFetch(plUrl, { ref, binary: true })).body.toString("utf8");
- if (pl.includes("#EXT-X-STREAM-INF")) {
-  const variants = [...pl.matchAll(/#EXT-X-STREAM-INF:[^\n]*\n([^\n]+)/g)].map((m) => ({ inf: m[0].split("\n")[0], uri: m[1].trim() }));
-  if (variants.length) {
-   variants.sort((a, b) =>
-    (Number((b.inf.match(/BANDWIDTH=(\d+)/) || [0, 0])[1]) || 0) -
-    (Number((a.inf.match(/BANDWIDTH=(\d+)/) || [0, 0])[1]) || 0));
-   plUrl = new URL(variants[0].uri, plUrl).toString();
-   pl = (await westFetch(plUrl, { ref, binary: true })).body.toString("utf8");
-  }
- }
- const segs = pl.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
- const total = segs.length;
- if (!total) throw new ScrapeError("playlist kosong / tak ada segment", "E_PARSE");
- const segPaths = segs.map((s) => new URL(s, plUrl).toString());
- const segDir = outBase + ".segs";
- fs.mkdirSync(segDir, { recursive: true });
- const workers = opts.workers ?? 8;
- let idx = 0, lastPct = -25;
- const t0 = Date.now();
- const failed = [];
- async function dlOne() {
-  while (!STOP) {
-   const i = idx++;
-   if (i >= total) return;
-   const name = path.join(segDir, String(i).padStart(5, "0") + ".ts");
-   let ok = false;
-   for (let attempt = 0; attempt < 4 && !ok; attempt++) {
-    if (STOP) break;
-    try {
-     const r = await westFetch(segPaths[i], { ref, timeoutMs: 60000, binary: true, retries: 1 });
-     if (!r.ok) throw new Error("HTTP " + r.status);
-     if (!r.body || r.body.length < 1000) throw new Error("segment terlalu kecil");
-     fs.writeFileSync(name, r.body);
-     ok = true;
-    } catch { if (STOP) break; await new Promise((x) => setTimeout(x, 400)); }
-   }
-   if (!ok) failed.push(i + 1);
-   const pct = Math.round((Math.min(idx, total) / total) * 100);
-   if (!opts.quiet && pct >= lastPct + 25) { lastPct = pct; LOG.note(`HLS ${pct}% (${Math.min(idx, total)}/${total}) ${((Date.now() - t0) / 1000).toFixed(0)}s`); }
-  }
- }
- await Promise.all(Array.from({ length: workers }, dlOne));
- if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
- if (failed.length) throw new ScrapeError(`${failed.length}/${total} segment gagal (${failed.slice(0, 5).join(",")}${failed.length > 5 ? ",…" : ""})`, "E_NET");
- const listFile = path.join(segDir, "list.txt");
- fs.writeFileSync(listFile, Array.from({ length: total }, (_, i) => `file '${path.resolve(path.join(segDir, String(i).padStart(5, "0") + ".ts"))}'`).join("\n"));
- const outMp4 = outBase + ".mp4";
- const tmpMp4 = outMp4 + ".part";
- const ff = spawn("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmpMp4], { stdio: ["ignore", "ignore", "pipe"] });
- let ferr = "";
- ff.stderr.on("data", (d) => (ferr += d.toString()));
- const ffKill = setTimeout(() => ff.kill("SIGKILL"), 600000);
- const ffStop = setInterval(() => { if (STOP) ff.kill("SIGKILL"); }, 2000);
- const code = await new Promise((resolve, reject) => { ff.on("close", (c) => resolve(c)); ff.on("error", reject); });
- clearTimeout(ffKill);
- clearInterval(ffStop);
- if (STOP) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError("dibatalkan", "E_ABORT"); }
- if (code !== 0) { try { fs.rmSync(tmpMp4, { force: true }); } catch { } throw new ScrapeError(`ffmpeg exit ${code}: ${ferr.slice(-300)}`, "E_MUX"); }
- kbValidateVideoFile(tmpMp4, { minBytes: 64_000 });
- fs.renameSync(tmpMp4, outMp4);
- if (opts.keepTs) { LOG.note(`segment disimpan: ${segDir} (${total} seg)`); } else { try { fs.rmSync(segDir, { recursive: true, force: true }); } catch { } }
- const size = fs.statSync(outMp4).size;
- if (!opts.quiet) LOG.note(`saved: ${outMp4} (${(size / 1048576).toFixed(1)}MB, ${total} seg)`);
- return outMp4;
+  const ref = opts.ref || "";
+  return hlsCollectDownload({
+    playlistUrl,
+    fetchText: async (u) => (await westFetch(u, { ref, binary: true })).body.toString("utf8"),
+    fetchSeg: async (u) => {
+      const r = await westFetch(u, { ref, timeoutMs: 60000, binary: true, retries: 1 });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.buf;
+    },
+    outBase, opts, label: opts.label || "barat",
+  });
 }
 
 
@@ -4570,7 +4764,6 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
 (E_BLOCKED), warm-up host + delay stealth, rotasi fingerprint, dan
 headless fallback (playwright/puppeteer) jalan otomatis; --proxy
 (opsional) buat rotasi IP; --headless off buat matikan fallback
-- -J/--json untuk output mesin; -o DIR out
 - -J/--json untuk output mesin; -o DIR out
 - lihat LEGAL.md sebelum menggunakan`;
 }
@@ -5469,7 +5662,7 @@ let outDir = path.join(dir, "t1");
 fs.mkdirSync(outDir, { recursive: true });
 cdn.reset();
 fs.writeFileSync(path.join(outDir, "vid.mp4"), "junk");
-let out = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir, "vid"),
+let out = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, quiet: true });
 const ext1 = hasFfmpeg() ? ".mp4" : ".ts";
 check(out.endsWith(ext1) && fs.existsSync(out), `net T1 unduh + overwrite file lama (${ext1})`);
@@ -5486,7 +5679,7 @@ cdn.delayMs = 120;
 cdn.mediaN = 60;
 STOP = false;
 CUR_CTL = new AbortController();
-const p2 = downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30 }, path.join(outDir, "vid"),
+const p2 = downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30, keys: [], mediaSeq: 0, hasEnd: true, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 3, maxWorkers: 8, quiet: true });
 const man2 = path.join(outDir, "vid.ts.part.json");
 let snap2 = null;
@@ -5510,7 +5703,7 @@ check(fs.statSync(path.join(outDir, "vid.ts.part")).size >= man2f.bytes, "net T2
 STOP = false;
 CUR_CTL = new AbortController();
 cdn.delayMs = 0;
-const out2 = await downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30 }, path.join(outDir, "vid"),
+const out2 = await downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30, keys: [], mediaSeq: 0, hasEnd: true, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 6, maxWorkers: 8, quiet: true });
 check(fs.existsSync(out2), "net T2 resume selesai");
 if (hasFfmpeg()) check(!fs.existsSync(path.join(outDir, "vid.ts")), "net T2 mp4 final tanpa .ts");
@@ -5524,13 +5717,13 @@ cdn.reset();
 cdn.delayMs = 2;
 cdn.fail404.add(5);
 let err404 = null;
-try { await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir, "vid"),
+try { await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, quiet: true }); }
 catch (e) { err404 = e; }
 check(err404 && /404/.test(err404.message) && /--resume/.test(err404.message), "net T3 404 fatal + hint --resume");
 check(fs.existsSync(path.join(outDir, "vid.ts.part.json")), "net T3 cache tersimpan");
 cdn.fail404.clear();
-const out3 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir, "vid"),
+const out3 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, quiet: true });
 check(fs.existsSync(out3), "net T3 resume setelah 404");
 
@@ -5539,7 +5732,7 @@ fs.mkdirSync(outDir, { recursive: true });
 cdn.reset();
 cdn.delayMs = 2;
 cdn.fail429.set(1, 2);
-const out4 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir, "vid"),
+const out4 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, quiet: true });
 check(fs.existsSync(out4), "net T4 429 + retry-after sukses");
 
@@ -5549,7 +5742,7 @@ cdn.reset();
 cdn.delayMs = 200;
 cdn.mediaN = 60;
 const maxActive = cdn.stats.maxActive;
-const out5 = await downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30 }, path.join(outDir, "vid"),
+const out5 = await downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30, keys: [], mediaSeq: 0, hasEnd: true, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 2, maxWorkers: 16, quiet: true });
 check(fs.existsSync(out5), "net T5 adaptive 60 segmen selesai");
 check(cdn.stats.maxActive > 2, `net T5 adaptive menaikkan concurrency (maxActive=${cdn.stats.maxActive})`);
@@ -5559,7 +5752,7 @@ fs.mkdirSync(outDir, { recursive: true });
 cdn.reset();
 cdn.delayMs = 2;
 cdn.mediaN = N;
-const out6 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir, "vid"),
+const out6 = await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, keepTs: true, quiet: true });
 check(fs.existsSync(out6) && fs.existsSync(path.join(outDir, "vid.ts")), "net T6 keepTs .ts + .mp4");
 check(!fs.existsSync(path.join(outDir, "vid.ts.part")), "net T6 .part dibersihkan");
@@ -5576,7 +5769,7 @@ let jsonErr = null;
 const savedQuiet = LOG.quiet;
 LOG.quiet = true;
 try {
-await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration }, path.join(outDir7, "vid"),
+await downloadHls({ mediaUrl: media240, segs: media.segs, duration: media.duration, keys: media.keys, mediaSeq: media.mediaSeq, hasEnd: media.hasEnd, map: null, byteRange: false }, path.join(outDir7, "vid"),
 { resume: true, workers: 4, maxWorkers: 8, json: true, quiet: true });
 } catch (e) { jsonErr = e; }
 LOG.quiet = savedQuiet;
@@ -5585,6 +5778,80 @@ check(!jsonErr, "net T7 json selesai tanpa error");
 check(captured.some((l) => l.includes('"progress"')), "net T7 progress JSON lines");
 check(captured.some((l) => l.includes('"status":"done"')), "net T7 JSON done");
 check(captured.every((l) => { try { JSON.parse(l); return true; } catch { return false; } }), "net T7 semua stdout valid JSON");
+
+// ── T8: engine HLS bersama (unifikasi) — AES-128 e2e, resume skip-if-exists, gagal-cepat ──
+if (!hasFfmpeg()) {
+check(true, "net T8 (skip: ffmpeg tidak ada)");
+} else {
+const dir8 = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-t8-"));
+const gen8 = await makeTestSegs(dir8, 12);
+const t8Key = crypto.randomBytes(16);
+const t8EncSegs = gen8.segs.map((sb, i) => {
+const iv = Buffer.alloc(16); iv.writeUInt32BE(3 + i, 12);
+const padLen = 16 - (sb.length % 16);
+const padded = Buffer.concat([sb, Buffer.alloc(padLen, padLen)]);
+const c = crypto.createCipheriv("aes-128-cbc", t8Key, iv);
+return Buffer.concat([c.update(padded), c.final()]);
+});
+let t8ReqCount = 0;
+const srv = http.createServer((rq, rs) => {
+const p = new URL(rq.url, "http://127.0.0.1").pathname;
+if (p.endsWith("/key.bin")) { rs.end(t8Key); return; }
+if (p.endsWith("/enc.m3u8")) {
+let s = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:3\n";
+s += '#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"\n';
+for (let i = 0; i < t8EncSegs.length; i++) s += `#EXTINF:0.5,\n/t8enc${i}.ts\n`;
+s += "#EXT-X-ENDLIST\n";
+rs.end(s);
+return;
+}
+if (p.endsWith("/plain.m3u8")) {
+let s = "#EXTM3U\n";
+for (let i = 0; i < gen8.segs.length; i++) s += `#EXTINF:0.5,\n/t8p${i}.ts\n`;
+s += "#EXT-X-ENDLIST\n";
+rs.end(s);
+return;
+}
+const m = /\/t8enc(\d+)\.ts$/.exec(p);
+if (m) { rs.end(t8EncSegs[Number(m[1])]); return; }
+const m2 = /\/t8p(\d+)\.ts$/.exec(p);
+if (m2) { t8ReqCount++; rs.end(gen8.segs[Number(m2[1])]); return; }
+if (p.endsWith("/live.m3u8")) { rs.end("#EXTM3U\n#EXTINF:4,\n/t8p0.ts\n"); return; }
+if (p.endsWith("/fmp4.m3u8")) { rs.end('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\n/t8p0.m4s\n#EXT-X-ENDLIST\n'); return; }
+rs.writeHead(404); rs.end("no");
+});
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+const b8 = `http://127.0.0.1:${srv.address().port}`;
+const fetchText8 = async (u) => (await (await fetch(u)).text());
+const fetchSeg8 = async (u) => {
+const r = await fetch(u);
+if (!r.ok) throw new Error("HTTP " + r.status);
+return Buffer.from(await r.arrayBuffer());
+};
+try {
+const mp4a = await hlsCollectDownload({ playlistUrl: `${b8}/enc.m3u8`, fetchText: fetchText8, fetchSeg: fetchSeg8, outBase: path.join(dir8, "enc"), opts: { quiet: true, workers: 3 }, label: "t8" });
+const d8 = ffprobeDuration(mp4a);
+check(fs.existsSync(mp4a) && fs.statSync(mp4a).size > 64_000, "net T8 engine bersama: AES-128 terdekripsi e2e");
+check(d8 === null || d8 > 4, `net T8 hasil dekripsi valid (${d8 ?? "tanpa ffprobe"})`);
+
+const out8b = path.join(dir8, "plain");
+t8ReqCount = 0;
+await hlsCollectDownload({ playlistUrl: `${b8}/plain.m3u8`, fetchText: fetchText8, fetchSeg: fetchSeg8, outBase: out8b, opts: { quiet: true, workers: 3, keepTs: true }, label: "t8" });
+check(t8ReqCount === 12, `net T8 unduh penuh 12 segmen (${t8ReqCount} req)`);
+t8ReqCount = 0;
+await hlsCollectDownload({ playlistUrl: `${b8}/plain.m3u8`, fetchText: fetchText8, fetchSeg: fetchSeg8, outBase: out8b, opts: { quiet: true, workers: 3 }, label: "t8" });
+check(t8ReqCount === 0, `net T8 resume skip-if-exists: 0 segmen diunduh ulang (${t8ReqCount} req)`);
+
+let le8 = null, fe8 = null;
+try { await hlsCollectDownload({ playlistUrl: `${b8}/live.m3u8`, fetchText: fetchText8, fetchSeg: fetchSeg8, outBase: path.join(dir8, "live"), opts: { quiet: true } }); } catch (e) { le8 = e; }
+try { await hlsCollectDownload({ playlistUrl: `${b8}/fmp4.m3u8`, fetchText: fetchText8, fetchSeg: fetchSeg8, outBase: path.join(dir8, "fmp4"), opts: { quiet: true } }); } catch (e) { fe8 = e; }
+check(le8?.code === "E_LIVE", "net T8 playlist live ditolak E_LIVE (gagal-cepat)");
+check(fe8?.code === "E_FORMAT", "net T8 fMP4/EXT-X-MAP ditolak E_FORMAT (gagal-cepat)");
+} finally {
+srv.close();
+fs.rmSync(dir8, { recursive: true, force: true });
+}
+}
 
 TEST_NET = false;
 cdn.close();
@@ -5614,6 +5881,83 @@ check(jar.header("https://x.test/a").includes("s=1"), "cookie Secure dikirim via
 check(!jar.header("http://x.test/a").includes("s=1"), "cookie Secure ditolak via http");
 jar.storeLines("https://x.test/", ["dead=1; Max-Age=0"]);
 check(!jar.header("https://x.test/a").includes("dead"), "cookie expiry Max-Age=0");
+}
+
+{
+// ── Toolkit HLS: parser tag, dekripsi AES-128, guard SSRF, cap ukuran, file privat ──
+const pl = parseMediaPlaylist([
+"#EXTM3U",
+"#EXT-X-MEDIA-SEQUENCE:7",
+'#EXT-X-KEY:METHOD=AES-128,URI="https://key.example/k",IV=0xdeadbeef',
+"#EXTINF:4,",
+"seg0.ts",
+'#EXT-X-KEY:METHOD=NONE',
+"#EXTINF:4,",
+"seg1.ts",
+"#EXT-X-ENDLIST",
+].join("\n"));
+check(pl.segs.length === 2 && pl.hasEnd && pl.mediaSeq === 7, "hls: parser media playlist (ENDLIST + mediaSeq)");
+check(pl.segs[0].key?.method === "AES-128" && pl.segs[0].key?.uri === "https://key.example/k" && pl.segs[0].key?.iv === "0xdeadbeef", "hls: EXT-X-KEY parse");
+check(pl.segs[1].key?.method === "NONE", "hls: EXT-X-KEY NONE menggantikan key sebelumnya");
+
+const plMap = parseMediaPlaylist('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\nseg.m4s\n#EXT-X-ENDLIST\n');
+check(!!plMap.map && plMap.map.uri === "init.mp4", "hls: EXT-X-MAP terdeteksi");
+const plLive = parseMediaPlaylist("#EXTM3U\n#EXTINF:4,\nseg0.ts\n");
+check(!plLive.hasEnd, "hls: live (tanpa ENDLIST) terdeteksi");
+const plAud = parseMediaPlaylist('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",URI="a/en.m3u8"\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n');
+check(plAud.audioRenditions.length === 1, "hls: rendisi audio EXT-X-MEDIA terdeteksi");
+
+let e1 = null, e2 = null, e3 = null, e4 = null;
+try { hlsAssertDownloadable(plMap, "t"); } catch (e) { e1 = e; }
+try { hlsAssertDownloadable(plLive, "t"); } catch (e) { e2 = e; }
+try { hlsAssertDownloadable(parseMediaPlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k"\n#EXTINF:4,\ns.ts\n#EXT-X-ENDLIST\n'), "t"); } catch (e) { e3 = e; }
+try { hlsAssertDownloadable(pl, "t"); } catch (e) { e4 = e; }
+check(e1?.code === "E_FORMAT", "hls: EXT-X-MAP -> E_FORMAT");
+check(e2?.code === "E_LIVE", "hls: live -> E_LIVE");
+check(e3?.code === "E_DRM", "hls: SAMPLE-AES -> E_DRM");
+check(!e4, "hls: playlist AES-128 valid lolos assert");
+
+{
+const key = crypto.randomBytes(16);
+const iv = Buffer.alloc(16); iv.writeUInt32BE(9, 12);
+const padLen = 16 - (77 % 16);
+const padded = Buffer.concat([Buffer.alloc(77, 0x47), Buffer.alloc(padLen, padLen)]);
+const c = crypto.createCipheriv("aes-128-cbc", key, iv);
+const enc = Buffer.concat([c.update(padded), c.final()]);
+const dec = hlsDecryptAes128(enc, key, iv);
+check(dec.subarray(0, 77).equals(Buffer.alloc(77, 0x47)), "hls: dekripsi AES-128 roundtrip");
+check(hlsIvFor("0x00000000000000000000000000000009", 0).equals(hlsIvFor(null, 9)), "hls: IV atribut == IV nomor urut");
+}
+
+check(isPrivateHost("10.1.2.3") && isPrivateHost("192.168.0.1") && isPrivateHost("127.0.0.1") && isPrivateHost("169.254.1.1") && isPrivateHost("::1") && isPrivateHost("100.64.1.1") && !isPrivateHost("8.8.8.8"), "ssrf: isPrivateHost benar");
+{
+const saved = TEST_NET;
+TEST_NET = false;
+let b1 = null, b2 = null;
+try { assertPublicHttpUrl("http://169.254.169.254/latest/meta-data"); } catch (e) { b1 = e; }
+try { assertPublicHttpUrl("ftp://example.com/x"); } catch (e) { b2 = e; }
+let pub = true;
+try { assertPublicHttpUrl("https://cdn.example.com/a.jpg"); } catch { pub = false; }
+TEST_NET = saved;
+check(b1?.code === "E_URL" && b2?.code === "E_URL" && pub, "ssrf: assertPublicHttpUrl blokir privat+skema, izinkan publik");
+}
+
+{
+const res = new Response("x".repeat(100));
+let err = null;
+try { await readBodyCapped(res, 50); } catch (e) { err = e; }
+check(!!err, "cap: readBodyCapped menolak body melebihi batas");
+const res2 = new Response("ok");
+check((await readBodyCapped(res2, 1024)).toString() === "ok", "cap: readBodyCapped lolos body kecil");
+}
+
+{
+const priv = path.join(RUN_TMP, "priv-test.json");
+writePrivateFile(priv, '{"a":1}');
+const mode = fs.statSync(priv).mode & 0o777;
+check(mode === 0o600, `private: file sensitif tertulis 0600 (dapat ${mode.toString(8)})`);
+fs.rmSync(priv, { force: true });
+}
 }
 
 {
@@ -6217,6 +6561,8 @@ if (stealthLevel === "high") {
 WARMUP = true;
 DELAY_MS = Math.max(DELAY_MS, 5000);
 }
+// --delay kini juga berlaku untuk provider barat (rt/xv); default 5s bila flag tidak diisi
+if (flags.delay !== undefined) WEST_STEALTH_DELAY = Math.max(250, flags.delay);
 if (flags.warmup) WARMUP = true;
 HEADLESS_MODE = flags.headless ?? "auto";
 if (flags.proxy) {
