@@ -325,8 +325,8 @@ fs.renameSync(src, dst);
 }
 
 // ── Agent keep-alive bersama: cekapa handshake TLS per permintaan (Node 18 mati keep-alive secara default) ──
-const KA_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16, keepAliveMsecs: 30000 });
-const KA_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16 });
+const KA_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16, keepAliveMsecs: 30000, family: 4 }); // shortcut: family:4 bypass broken dual-stack/IPv6 happy-eyeballs hang; upgrade: auto-detect per-host
+const KA_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16, family: 4 });
 function kaAgent(protocol) {
 return String(protocol || "").startsWith("https") ? KA_HTTPS_AGENT : KA_HTTP_AGENT;
 }
@@ -4579,13 +4579,21 @@ function xnCards(body) {
 const out = [];
 const seen = new Set();
 // root card: <div id="video-thumb-<eid>"|<div id="video_<eid>" ... class="thumb-block...">
-for (const m of body.matchAll(/<div[^>]*id="video(?:-thumb-|_)([a-z0-9]+)"[^>]*class="thumb-block[^"]*"([\s\S]*?)(?=<div[^>]*id="video(?:-thumb-|_)[a-z0-9]+"|$)/gi)) {
-const id = m[1];
+for (const m of body.matchAll(/<div[^>]*id="video-thumb-[a-z0-9]+"[^>]*class="[^"]*thumb-block[^"]*"([\s\S]*?)(?=<div[^>]*id="video-thumb-[a-z0-9]+"|$)/gi)) {
+const id = (m[0].match(/id="video-thumb-([a-z0-9]+)"/) || [])[1];
 if (seen.has(id)) continue;
 const b = m[0];
 const href = (b.match(/<a[^>]*class="thumb-link"[^>]*href="([^"]+)"/) || b.match(/<a[^>]*href="(\/video-[a-z0-9]+[^"]*)"/) || [])[1] || "";
 if (!href) continue;
-const thumb = (b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
+const thumb = (() => {
+const dj = b.match(/data-video='([\s\S]*?)'(?=[\s>])/);
+if (dj) {
+let raw = dj[1].replace(/\\"/g, '"').replace(/\\\//g, "/");
+const tm = raw.match(/"sfwThumbUrl":"(https:[^"]+)"/) || raw.match(/"mozaiqueListing":"(https:[^"]+)"/);
+if (tm) return tm[1];
+}
+return (b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
+})();
 const title = (b.match(/<a[^>]*class="title"[^>]*title="([^"]*)"/) || b.match(/<a[^>]*class="title"[^>]*href="[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
 const dur = (b.match(/<div[^>]*class="[^"]*metadata[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]*)<\/span>/) || [])[1] || "";
 const hd = (b.match(/<span[^>]*class="[^"]*video-hd[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
@@ -4858,8 +4866,8 @@ if (!vidM || vidM[1] !== id) continue;
 seen.add(id);
 const thumb = (b.match(/<img[^>]*src="([^"]+)"/) || b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
 const title = (b.match(/<a[^>]*class="video-title[^"]*"[^>]*>([\s\S]*?)<\/a>/) || [])[1] || "";
-const dur = (b.match(/class="video-duration"[^>]*>([^<]*)</) || [])[1] || "";
-const q = (b.match(/class="max-quality"[^>]*>([^<]*)</) || [])[1] || "";
+const dur = (b.match(/class="[^"]*video-duration[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
+const q = (b.match(/class="[^"]*max-quality[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
 out.push(tubeCard({
 id, slug: `video/${id}`, title: title.replace(/\s+/g, " "), duration: dur.trim() || null, quality: q.trim() || null,
 url: hrefM[1], thumb,
@@ -4918,13 +4926,14 @@ const out = [];
 const seen = new Set();
 const parts = String(html).split(/(?=<li[^>]*class="grid__item[^"]*grid__item--video-thumb)/);
 for (const raw of parts) {
-const im = raw.match(/^<li[^>]*data-video-id="(\d+)"/) || raw.match(/^<li[^>]*>(?:[\s\S]*?)data-video-id="(\d+)"/);
-const id = im && im[1];
-if (!id || seen.has(id)) continue;
 const b = raw.split(/\n\s*<li\b/)[0];
-const hrefM = b.match(/<a[^>]*href="(\/video\/[^\/"]+?)\/?"[^>]*data-video-id="\d+"/) || b.match(/data-video-id="\d+"[^>]*>[\s\S]*?<a[^>]*href="(\/video\/[^\/"]+?)\/?"/);
+const im = b.match(/data-video-id="(\d+)"/);
+if (!im || seen.has(im[1])) continue;
+const id = im[1];
+const hrefM = b.match(/<a[^>]*href="((?:https?:\/\/(?:www\.)?porn300\.com)?\/video\/[^\/"]+?)\/?"/);
 if (!hrefM) continue;
-const slug = hrefM[1];
+const slug = (hrefM[1].match(/\/video\/([^\/"]+)/) || [])[1];
+if (!slug) continue;
 seen.add(id);
 const thumb = tubeNormUrl((b.match(/<img[^>]*data-src="(https?:[^"]+)"/) || b.match(/<img[^>]*src="(https?:[^"]+)"/) || [])[1] || "");
 const title = (b.match(/<h3[^>]*class="grid__item__title"[^>]*>([^<]*)</) || b.match(/<img[^>]*alt="([^"]*)"/) || [])[1] || "";
