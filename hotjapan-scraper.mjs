@@ -6055,7 +6055,7 @@ if (!first) await sleep(PAUSE);
 first = false;
 const key = keys[i], P = MP_PROVIDERS[key], rec = results[i];
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}] h${round}…`);
-const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat };
+const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat, lang: dlOpts.lang ?? "en" };
 let fresh = 0;
 try {
 const page = basePage + round - 1;
@@ -6284,6 +6284,8 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 - info/dl: target URL/ID/kode auto-detect provider (host URL > heuristik
  bentuk + validasi per provider; 404 = fall-through ke kandidat berikut)
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
+- --lang L diteruskan ke missav (ms) di mode mp (mirror bahasa; default en,
+ kalau ms 0 hasil coba --lang ja)
 - --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
 - --per N batasi max video per provider (default tak terbatas; scan stop
   begitu semua provider mencapai cap-nya)
