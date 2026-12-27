@@ -4500,7 +4500,7 @@ return finalPath;
 // ── [TUBE-ENGINE-INSERT] ──
 // ── Tube engine bersama: 6 provider barat (xn xx, ep eporner, pt porntrex, tf tnaflix, p3 porn300, xf xxxfiles) ──
 const TUBE_H = {
-XN: "xnxx.com", EP: "eporner.com", PT: "porntrex.com", TF: "tnaflix.com", P3: "porn300.com", XF: "xxxfiles.com",
+XN: "xnxx.com", EP: "eporner.com", TF: "tnaflix.com", P3: "porn300.com", XF: "xxxfiles.com",
 };
 function pickTubeVariant(variants, res) {
 if (!variants || !variants.length) return null;
@@ -5975,7 +5975,7 @@ if (!items.length) { console.log("(tidak ada video)"); return; }
 for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb}`);
 }
 
-const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv", "xn", "ep", "pt", "tf", "p3", "xf"];
+const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv", "xn", "ep", "tf", "p3", "xf"];
 
 const MP_PROVIDERS = {
 ms: { label: "missav", itemRef: (i) => i.slug || "", validate: msValidateTarget, info: (t, o) => cmdInfo(msValidateTarget(t), o.lang || "en", o.thumbs !== false), dl: (ts, o) => cmdDl(ts.map(msValidateTarget), o), search: (q, p, o, sp) => msProviderItems("search", q, sp, o), list: (sp, p, o) => msProviderItems("list", null, sp, o) },
@@ -5988,7 +5988,6 @@ xv: { label: "xvideos", itemRef: (i) => i.id || i.slug || "", validate: xvValida
 // ── 6 provider tube (engine bersama TUBE_DEFS): xn HSL butuh ffmpeg; ep/pt/tf/p3/xf MP4 langsung ──
 xn: { label: "xnxx", itemRef: (i) => i.id || "", validate: (t) => xnValidateTarget(t), info: (t, o) => tubeInfo("xn", t, o), dl: (ts, o) => tubeDl("xn", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "xn", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "xn", null, sp ?? 1, p ?? 0, o) },
 ep: { label: "eporner", itemRef: (i) => i.id || "", validate: (t) => epVideo(t), info: (t, o) => tubeInfo("ep", t, o), dl: (ts, o) => tubeDl("ep", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "ep", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "ep", null, sp ?? 1, p ?? 0, o) },
-pt: { label: "porntrex", itemRef: (i) => i.id || "", validate: (t) => ptVideo(t), info: (t, o) => tubeInfo("pt", t, o), dl: (ts, o) => tubeDl("pt", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "pt", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "pt", null, sp ?? 1, p ?? 0, o) },
 tf: { label: "tnaflix", itemRef: (i) => i.id || "", validate: (t) => tfVideo(t), info: (t, o) => tubeInfo("tf", t, o), dl: (ts, o) => tubeDl("tf", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "tf", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "tf", null, sp ?? 1, p ?? 0, o) },
 p3: { label: "porn300", itemRef: (i) => i.id || i.slug || "", validate: (t) => p3Video(t), info: (t, o) => tubeInfo("p3", t, o), dl: (ts, o) => tubeDl("p3", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "p3", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "p3", null, sp ?? 1, p ?? 0, o) },
 xf: { label: "xxxfiles", itemRef: (i) => i.id || i.slug || "", validate: (t) => xfVideo(t), info: (t, o) => tubeInfo("xf", t, o), dl: (ts, o) => tubeDl("xf", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "xf", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "xf", null, sp ?? 1, p ?? 0, o) },
@@ -6007,7 +6006,6 @@ function mpDetectProvider(target) {
 const s = String(target).trim().toLowerCase();
 if (s.includes("xnxx.com")) return ["xn"];
 if (s.includes("eporner.com")) return ["ep"];
-if (s.includes("porntrex.com")) return ["pt"];
 if (s.includes("tnaflix.com")) return ["tf"];
 if (s.includes("porn300.com")) return ["p3"];
 if (s.includes("xxxfiles.com")) return ["xf"];
@@ -6271,7 +6269,7 @@ throw e;
 }
 
 function mpHelpText() {
-return `mode multiprovider (13 provider: ms missav · kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos · xn xnxx · ep eporner · pt porntrex · tf tnaflix · p3 porn300 · xf xxxfiles):
+return `mode multiprovider (12 provider: ms missav · kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos · xn xnxx · ep eporner · tf tnaflix · p3 porn300 · xf xxxfiles):
 node hotjapan-scraper.mjs mp search <query> [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp list [page] [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp info <target|url>
@@ -7475,12 +7473,11 @@ check(mpDetectProvider("hetmvdm0d28")[0] === "xv", "mp 11-char -> xv dulu");
 check(mpDetectProvider("HSS-123")[0] === "ms", "mp slug -> ms dulu");
 check(mpDetectProvider("https://www.xnxx.com/video-abc123/x/").join(",") === "xn", "mp URL xnxx -> xn");
 check(mpDetectProvider("https://eporner.com/video-abc123/").join(",") === "ep", "mp URL eporner -> ep");
-check(mpDetectProvider("https://www.porntrex.com/video/123/x/").join(",") === "pt", "mp URL porntrex -> pt");
 check(mpDetectProvider("https://tnaflix.com/video123").join(",") === "tf", "mp URL tnaflix -> tf");
 check(mpDetectProvider("https://www.porn300.com/video/slug-1/").join(",") === "p3", "mp URL porn300 -> p3");
 check(mpDetectProvider("https://www.xxxfiles.com/video/abc").join(",") === "xf", "mp URL xxxfiles -> xf");
-check(MP_PROVIDERS.xn && MP_PROVIDERS.ep && MP_PROVIDERS.pt && MP_PROVIDERS.tf && MP_PROVIDERS.p3 && MP_PROVIDERS.xf, "mp registry 6 tube ada");
-check(MP_ALL.length === 13, "mp MP_ALL 13 provider");
+check(MP_PROVIDERS.xn && MP_PROVIDERS.ep && MP_PROVIDERS.tf && MP_PROVIDERS.p3 && MP_PROVIDERS.xf, "mp registry 5 tube ada");
+check(MP_ALL.length === 12, "mp MP_ALL 12 provider");
 check(mpParseProviders("").join(",") === MP_ALL.join(","), "mp --providers kosong = semua");
 check(mpParseProviders("rt, xv").join(",") === "rt,xv", "mp --providers filter + dedup");
 let bad = false;
@@ -7496,7 +7493,7 @@ check(MP_PROVIDERS.ms.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemR
 check(MP_PROVIDERS.kb.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef kb = slug");
 check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp itemRef js = code");
 check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
-check(Object.keys(MP_PROVIDERS).length === 13, "mp registry 13 provider");
+check(Object.keys(MP_PROVIDERS).length === 12, "mp registry 13 provider");
 }
 {
 const oS = MP_PROVIDERS.kb.search, oL = MP_PROVIDERS.kb.list;
@@ -7551,8 +7548,6 @@ xn <sub> provider xnxx.com (barat; unduh video FULL via HLS multi-variant, butuh
 list [page] · search <q> · info <url> · dl <url> [--res WxH]
 ep <sub> provider eporner.com (barat; unduh MP4 langsung, tanpa ffmpeg):
 list [page] · search <q> · info <kode|url> · dl <kode|url> [--res WxH]
-pt <sub> provider porntrex.com (barat; unduh MP4 langsung, tanpa ffmpeg):
-list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
 tf <sub> provider tnaflix.com (barat; unduh MP4 langsung, tanpa ffmpeg):
 list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
 p3 <sub> provider porn300.com (barat; unduh MP4 langsung, tanpa ffmpeg):
@@ -7764,7 +7759,6 @@ break;
 }
 case "xn":
 case "ep":
-case "pt":
 case "tf":
 case "p3":
 case "xf": {
