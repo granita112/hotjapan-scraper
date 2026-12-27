@@ -4608,8 +4608,9 @@ function xnCards(body) {
 const out = [];
 const seen = new Set();
 // root card: <div id="video-thumb-<eid>"|<div id="video_<eid>" ... class="thumb-block...">
-for (const m of body.matchAll(/<div[^>]*id="video-thumb-[a-z0-9]+"[^>]*class="[^"]*thumb-block[^"]*"([\s\S]*?)(?=<div[^>]*id="video-thumb-[a-z0-9]+"|$)/gi)) {
-const id = (m[0].match(/id="video-thumb-([a-z0-9]+)"/) || [])[1];
+// root card: /best pakai id="video-thumb-<eid>" + data-video JSON; /search pakai id="video_<eid>" + data-id
+for (const m of body.matchAll(/<div[^>]*id="video[-_](?:thumb-)?[a-z0-9]+"[^>]*class="[^"]*thumb-block[^"]*"([\s\S]*?)(?=<div[^>]*id="video[-_](?:thumb-)?[a-z0-9]+"|$)/gi)) {
+const id = (m[0].match(/id="video[-_](?:thumb-)?([a-z0-9]+)"/) || [])[1];
 if (seen.has(id)) continue;
 const b = m[0];
 const href = (b.match(/<a[^>]*class="thumb-link"[^>]*href="([^"]+)"/) || b.match(/<a[^>]*href="(\/video-[a-z0-9]+[^"]*)"/) || [])[1] || "";
@@ -4621,16 +4622,18 @@ let raw = dj[1].replace(/\\"/g, '"').replace(/\\\//g, "/");
 const tm = raw.match(/"sfwThumbUrl":"(https:[^"]+)"/) || raw.match(/"mozaiqueListing":"(https:[^"]+)"/);
 if (tm) return tm[1];
 }
-return (b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
+return (b.match(/<img[^>]*data-mzl="([^"]+)"/) || b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
 })();
-const title = (b.match(/<a[^>]*class="title"[^>]*title="([^"]*)"/) || b.match(/<a[^>]*class="title"[^>]*href="[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
-const dur = (b.match(/<div[^>]*class="[^"]*metadata[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]*)<\/span>/) || [])[1] || "";
-const hd = (b.match(/<span[^>]*class="[^"]*video-hd[^"]*"[^>]*>([^<]*)</) || [])[1] || "";
+const title = (b.match(/<a[^>]*class="title"[^>]*title="([^"]*)"/) || b.match(/<a[^>]*class="title"[^>]*href="[^"]*"[^>]*>([^<]*)</) || b.match(/<a[^>]*title="([^"]+)"/) || [])[1] || "";
+const meta = (b.match(/<(?:div|p)[^>]*class="[^"]*metadata[^"]*">([\s\S]*?)<\/(?:div|p)>/) || [])[1] || "";
+const dur = (meta.match(/\d+\s*(?:min|sec|s)\b|\d+h\b/i) || [])[0] || "";
+const hdM = meta.match(/\b(\d{2,4}p|SD|HD|FHD|UHD|\dK)\s*<\/span>/i) || b.match(/<span[^>]*class="[^"]*video-hd[^"]*"[^>]*>\s*(\d{2,4}p|SD|HD|FHD|UHD|\dK)/i);
+const hd = hdM ? hdM[1] : "";
 seen.add(id);
 out.push(tubeCard({
 id, slug: `video-${id}`, title,
 duration: (dur || "").trim() || null,
-quality: (hd || "").trim() || null,
+quality: hd || null,
 url: new URL(href, `https://${XN_HOST}/`).toString(),
 thumb: thumb ? (thumb.includes("blank.gif") ? "" : thumb) : "",
 }));
@@ -5031,7 +5034,7 @@ const id = hrefM[1].match(/\/videos\/(\d+)/)[1];
 if (seen.has(id)) continue;
 seen.add(id);
 const thumb = (b.match(/<img[^>]*src="(https?:[^"]+)"/) || b.match(/<img[^>]*data-src="([^"]+)"/) || [])[1] || "";
-const title = (b.match(/class="thumb__title"[\s\S]*?<span[^>]*>([^<]*)</) || b.match(/<img[^>]*alt="([^"]*)"/) || [])[1] || "";
+const title = ((b.match(/class="thumb__title"[\s\S]*?<span[^>]*>([^<]*)</) || b.match(/<img[^>]*alt="([^"]*)"/) || [])[1] || "").replace(/^\\*https?:\\?\/\\?\/\S+\s*/, "").trim();
 const dur = (b.match(/class="thumb__duration"[^>]*>([^<]*)</) || [])[1] || "";
 const q = (b.match(/class="thumb__bage"[^>]*>([^<]*)</) || [])[1] || "";
 out.push(tubeCard({
@@ -7493,7 +7496,7 @@ check(MP_PROVIDERS.ms.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemR
 check(MP_PROVIDERS.kb.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef kb = slug");
 check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp itemRef js = code");
 check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
-check(Object.keys(MP_PROVIDERS).length === 12, "mp registry 13 provider");
+check(Object.keys(MP_PROVIDERS).length === 12, "mp registry 12 provider");
 }
 {
 const oS = MP_PROVIDERS.kb.search, oL = MP_PROVIDERS.kb.list;
@@ -7556,7 +7559,7 @@ xf <sub> provider xxxfiles.com (barat; unduh MP4 langsung, tanpa ffmpeg):
 list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
  ms (missav) provider native: command info/search/dl/thumb di atas; di mode
 mp ikut sebagai provider "ms" (list via /en/new, search via /en/search)
-mp <sub> multi-provider (13 sekaligus: ms,kb,xh,js,bi,rt,xv,xn,ep,pt,tf,p3,xf):
+mp <sub> multi-provider (12 sekaligus: ms,kb,xh,js,bi,rt,xv,xn,ep,tf,p3,xf):
  search <q> / list [page] gabung semua provider [--providers P];
  info <t|url> / dl <t|url> auto-detect provider; tanpa sub = menu (TTY)
 
@@ -7564,7 +7567,7 @@ flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
  -q --quiet       minimal output     -v --verbose   detail
  -J --json        output mesin       -D --dry-run   rencanakan saja
- -P --providers P subset provider mode mp (default semua 13)
+ -P --providers P subset provider mode mp (default semua 12)
 --per N max video per provider (mode mp; default tak terbatas)
 
 flags download (search/dl):
