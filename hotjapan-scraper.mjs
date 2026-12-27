@@ -4320,9 +4320,38 @@ r.on("error", reject);
 resolve(out);
 });
 req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout " + u.hostname)));
-req.on("error", reject);
+req.on("error", (e) => {
+// fallback undici: CDN/CF kadang reset TLS fingerprint Node lama (https modul) tapi undici fetch lolos
+if (e instanceof ScrapeError) throw e;
+if (e && /ECONNRESET|timeout|socket hang/i.test(e.message || e.code || "")) {
+westMediaOnceUndici(url, { ref, headers, timeoutMs, cookie: ck }).then(resolve, reject);
+return;
+}
+reject(e);
+});
 req.end();
 });
+}
+
+async function westMediaOnceUndici(url, { ref, headers = {}, timeoutMs = 60000, cookie } = {}) {
+if (TEST_NET) throw new ScrapeError("undici fallback tak ada di selftest", "E_NET");
+const u = new URL(url);
+const h = {
+"user-agent": westUa,
+"accept": "*/*",
+"accept-language": "en-US,en;q=0.9",
+"accept-encoding": "identity",
+...(cookie ? { cookie: cookie } : {}),
+...(ref ? { referer: ref } : {}),
+...headers,
+};
+const r = await fetch(u, { headers: h, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+const outHeaders = {};
+r.headers.forEach((v, k) => { outHeaders[k] = v; });
+const sc = r.headers.getSetCookie ? r.headers.getSetCookie() : [];
+if (sc && sc.length) { try { JAR.storeLines(u.href, sc); } catch { } }
+// res sebagai async iterator (ReadonlyStream) — kompatibel for-await di westDownloadMp4
+return { status: r.status, headers: outHeaders, res: r.body };
 }
 
 async function westDownloadMp4(url, outBase, opts = {}) {
