@@ -17,7 +17,7 @@ async function loadUndici() {
 }
 
 
-const VERSION = "2.11.0";
+const VERSION = "2.12.0";
 const TMP_DIR = path.join(os.tmpdir(), "hotjapan-scraper");
 fs.mkdirSync(TMP_DIR, { recursive: true });
 let RUN_TMP = TMP_DIR;
@@ -1216,34 +1216,68 @@ this.written = 0;
 this.bytes = 0;
 this.fd = -1;
 this.chain = Promise.resolve();
+this.lens = [];     // byte length per segment index (urutan tulis
+this.hashes = [];   // sha256 hex per segment index (paralel dgn lens)
 }
 open() {
 let manifest = null;
 try { manifest = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")); } catch { }
 let startIndex = 0, startBytes = 0;
+const hasMeta = !!(manifest && Array.isArray(manifest.hashes) && Array.isArray(manifest.lens));
 const validCache = !!(this.resume && manifest && manifest.url === this.mediaUrl && manifest.total === this.total &&
+hasMeta &&
 Number.isInteger(manifest.written) && manifest.written >= 0 && manifest.written <= this.total &&
 Number.isFinite(manifest.bytes) && manifest.bytes >= 0 &&
 (() => { try { return fs.statSync(this.partPath).size >= manifest.bytes; } catch { return false; } })());
 if (validCache) {
-startIndex = manifest.written;
-startBytes = manifest.bytes;
+this.lens = manifest.lens.slice();
+this.hashes = manifest.hashes.slice();
+// verifikasi integritas segmen cached: hash tiap segmen dari .part
+try {
+const fdv = fs.openSync(this.partPath, "r");
+try {
+const size = fs.fstatSync(fdv).size;
+let off = 0, okLen = 0;
+for (let i = 0; i < this.hashes.length; i++) {
+const len = Number(this.lens[i]) || 0;
+if (len <= 0 || off + len > size) break;
+const chunk = Buffer.alloc(len);
+fs.readSync(fdv, chunk, 0, len, off);
+const got = crypto.createHash("sha256").update(chunk).digest("hex");
+if (got !== this.hashes[i]) break;
+off += len; okLen++;
+}
+this.lens = this.lens.slice(0, okLen);
+this.hashes = this.hashes.slice(0, okLen);
+startIndex = this.hashes.length;
+startBytes = off;
+} finally {
+fs.closeSync(fdv);
+}
+} catch {
+this.lens = []; this.hashes = []; startIndex = 0; startBytes = 0;
+}
 } else {
 fs.rmSync(this.partPath, { force: true });
 fs.rmSync(this.manifestPath, { force: true });
 }
-this.fd = fs.openSync(this.partPath, validCache ? "r+" : "w");
-if (validCache) fs.ftruncateSync(this.fd, startBytes);
+this.fd = fs.openSync(this.partPath, validCache && startIndex > 0 ? "r+" : "w");
+if (startBytes > 0) fs.ftruncateSync(this.fd, startBytes);
 this.written = startIndex;
 this.bytes = startBytes;
 this.saveNow();
 return { startIndex, startBytes };
 }
+// catat metadata segmen saat ditulis sukses, buat resume bisa verifikasi
+recordMeta(i, buf) {
+this.lens[i] = buf.length;
+this.hashes[i] = crypto.createHash("sha256").update(buf).digest("hex");
+}
 saveNow() {
-fs.writeFileSync(this.manifestPath, JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes }));
+fs.writeFileSync(this.manifestPath, JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes, lens: this.lens, hashes: this.hashes }));
 }
 saveThrottled() {
-const json = JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes });
+const json = JSON.stringify({ url: this.mediaUrl, total: this.total, written: this.written, bytes: this.bytes, lens: this.lens, hashes: this.hashes });
 this.chain = this.chain.then(async () => {
 const tmp = this.manifestPath + ".tmp";
 await fs.promises.writeFile(tmp, json);
@@ -1317,10 +1351,12 @@ draining = true;
 drainPromise = (async () => {
 try {
 while (!writeError && !STOP && pending.has(nextWrite)) {
-const b = pending.get(nextWrite);
-pending.delete(nextWrite);
+const idx = nextWrite;
+const b = pending.get(idx);
+pending.delete(idx);
 pendingBytes -= b.length;
 await writeChunk(b, cache.bytes);
+cache.recordMeta(idx, b);
 nextWrite++;
 cache.written = nextWrite;
 cache.bytes += b.length;
@@ -6342,57 +6378,136 @@ if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["ms", "kb", "bi", "js", "xh"];
 return MP_ALL.slice();
 }
 
-async function withCappedLog(fn) {
-const orig = console.log;
+// capture console.log per-panggilan; aman paralel: hook bersama, tiap
+// caller punya array sendiri; hook baru dilepas saat tak ada caller tersisa.
+// shortcut: hanya bisa menampung caller ber-JSON; panggil berurutan kalau
+// provider memancarkan beberapa objek JSON
+const capStack = [];
+let capOrigLog = null;
+async function withCappedLog(fn, providerLabel, providerKey) {
 const lines = [];
-console.log = (...a) => { lines.push(a.join(" ")); };
-try { await fn(); } finally { console.log = orig; }
+capStack.push(lines);
+if (capStack.length === 1) {
+capOrigLog = console.log;
+console.log = (...a) => { const l = a.join(" "); for (const arr of capStack) arr.push(l); };
+}
+try { await fn(); } finally {
+// buang ENTRI SENDIRI (bukan LIFO pop: caller lain bisa masih aktif)
+const idx = capStack.indexOf(lines);
+if (idx >= 0) capStack.splice(idx, 1);
+if (capStack.length === 0 && capOrigLog !== null) { console.log = capOrigLog; capOrigLog = null; }
+}
 let parsed = null;
 for (const l of lines) {
 if (!l.trimStart().startsWith("{")) continue;
-try { parsed = JSON.parse(l); break; } catch { }
+try {
+const j = JSON.parse(l);
+// paralel: buang JSON milik provider lain (field "provider" = label atau key)
+if (providerLabel !== undefined && j && j.provider && j.provider !== providerLabel && j.provider !== providerKey) continue;
+parsed = j; break;
+} catch { }
 }
 return { lines, parsed };
 }
 
+// durasi jadi detik utuh supaya 3723 ≡ "1:02:03" (format beda antar provider)
+function durToSec(v) {
+const s = String(v ?? "").trim();
+if (!s) return "";
+if (/^\d+$/.test(s)) return s;
+const parts = s.split(":").map((x) => parseInt(x, 10));
+if (parts.some((x) => !Number.isFinite(x))) return s;
+return String(parts.reduce((a, b) => a * 60 + b, 0));
+}
+// kunci dedup lintas-provider: judul dinormalisasi + durasi (kalau ada);
+// judul kosong -> pakai ref item
+function dedupKey(it, ref) {
+const t = String(it.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+if (!t) return ref || "";
+const d = durToSec(it.dur !== undefined ? it.dur : it.duration);
+return `${t}|${d}`;
+}
+
+// target dari stdin/teks: buang baris kosong & komentar #
+function parseStdinTargets(data) {
+return String(data).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+
 async function mpRunAll(mode, arg, pages, keys, dlOpts) {
-const PAUSE = 2000;
 const basePage = mode === "list" ? Math.max(1, Number(arg) || 1) : 1;
 const rounds = pages === 0 ? 100 : Math.max(1, pages);
 const cap = Number(dlOpts.perProvider) || 0;
+const mpWorkers = Math.max(1, Math.min(Number(dlOpts.mpWorkers) || 4, keys.length));
 const results = keys.map((key) => ({ provider: key, label: MP_PROVIDERS[key].label, ok: true, total: 0, items: [], error: null }));
 const seen = keys.map(() => new Set());
 const alive = keys.map(() => true);
-let first = true;
-for (let round = 1; round <= rounds; round++) {
-if (STOP || !alive.some(Boolean)) break;
-for (let i = 0; i < keys.length; i++) {
-if (!alive[i]) continue;
-if (!first) await sleep(PAUSE);
-first = false;
+const deadIdx = new Set(); // provider yang mati (error / abort)
+const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat, lang: dlOpts.lang ?? "en" };
+async function run(i, round) {
+if (STOP || !alive[i]) return;
 const key = keys[i], P = MP_PROVIDERS[key], rec = results[i];
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}] h${round}…`);
-const popts = { json: true, quiet: true, thumbs: false, out: dlOpts.out || ".", workers: dlOpts.workers ?? 8, res: dlOpts.res, keepTs: !!dlOpts.keepTs, cat: dlOpts.cat, lang: dlOpts.lang ?? "en" };
 let fresh = 0;
 try {
 const page = basePage + round - 1;
-const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, page) : P.list(page, 1, popts));
+const { parsed } = await withCappedLog(() => mode === "search" ? P.search(arg, 1, popts, page) : P.list(page, 1, popts), P.label, key);
 for (const it of parsed?.items || []) {
 if (cap && rec.items.length >= cap) break;
 const ref = P.itemRef(it);
-if (ref && seen[i].has(ref)) continue;
+const inSeen = ref && seen[i].has(ref);
 if (ref) seen[i].add(ref);
+if (ref && inSeen) continue;
 rec.items.push(it);
 fresh++;
 }
 } catch (e) {
 if (e instanceof ScrapeError && e.code === "E_ABORT") { alive[i] = false; }
 else { rec.ok = false; rec.error = e?.message || String(e); alive[i] = false; }
+deadIdx.add(i);
 }
 rec.total = rec.items.length;
 if (!dlOpts.json) console.error(`· mp ${mode} [${P.label}]: ${rec.ok ? `+${fresh} (total ${rec.total})` : `gagal — ${rec.error}`}`);
 if (rec.ok && (fresh === 0 || (cap && rec.total >= cap))) alive[i] = false;
 }
+// fetch halaman paralel (batas --mp-w); hasil tetap per-provider di urutan keys
+const jobs = [];
+for (let round = 1; round <= rounds; round++)
+for (let i = 0; i < keys.length; i++) jobs.push({ i, round });
+let cursor = 0;
+const worker = async () => {
+while (cursor < jobs.length) {
+if (STOP || !alive.some(Boolean)) return;
+const job = jobs[cursor++];
+await run(job.i, job.round);
+}
+};
+await Promise.all(Array.from({ length: mpWorkers }, () => worker()));
+// provider yang error (bukan abort) dicoba sekali lagi di akhir run
+if (!STOP) {
+const dead = keys.map((k, i) => i).filter((i) => deadIdx.has(i) && results[i].ok === false);
+if (dead.length) {
+await sleep(dlOpts.retryDelayMs ?? 5000);
+let recovered = 0;
+for (const i of dead) {
+if (STOP) break;
+const rec = results[i]; rec.ok = true; rec.error = null; alive[i] = true;
+try { await run(i, 1); } catch { }
+if (rec.ok) recovered++;
+}
+if (!dlOpts.json) console.error(`retry: ${dead.length} provider, ${recovered} pulih`);
+}
+}
+// arsip jsonl: satu baris JSON per item (append, aman di-pipe ke jq)
+if (dlOpts.outJsonl) {
+const lines = [];
+for (const rec of results) {
+if (!rec.ok) continue;
+const P = MP_PROVIDERS[rec.provider];
+for (const it of rec.items) {
+lines.push(JSON.stringify({ provider: rec.provider, ref: P.itemRef(it), title: it.title || null, url: it.url || it.thumb || P.itemRef(it) || null }));
+}
+}
+if (lines.length) fs.appendFileSync(dlOpts.outJsonl, lines.join("\n") + "\n");
 }
 return results;
 }
@@ -6439,22 +6554,32 @@ console.log(JSON.stringify({ provider: "multi", kind: mode, query: mode === "sea
 return;
 }
 if (!isInteractive(dlOpts)) {
+const dd = dlOpts.noDedup ? null : new Set();
 for (const rec of results) {
 if (!rec.ok) { console.log(`${rec.provider}\t-\t(gagal) ${rec.error}`); continue; }
 const P = MP_PROVIDERS[rec.provider];
 if (!rec.items.length) { console.log(`${rec.provider}\t-\t(0 hasil)`); continue; }
-for (const it of rec.items) console.log(`${rec.provider}\t${P.itemRef(it)}\t${it.title || ""}\t${it.thumb || ""}`);
+for (const it of rec.items) {
+const ref = P.itemRef(it);
+if (dd) { const k = dedupKey(it, ref); if (dd.has(k)) continue; dd.add(k); }
+console.log(`${rec.provider}\t${ref}\t${it.title || ""}\t${it.thumb || ""}`);
+}
 }
 return;
 }
 const flat = [];
 const perProvider = [];
+const dd = dlOpts.noDedup ? null : new Set();
 for (const rec of results) {
 const P = MP_PROVIDERS[rec.provider];
 if (!rec.ok) { LOG.err(`[${P.label}] ${rec.error}`); continue; }
 if (!rec.items.length) { LOG.note(`[${P.label}] 0 hasil`); continue; }
 perProvider.push({ P, rec });
-for (const it of rec.items) flat.push({ key: rec.provider, ref: P.itemRef(it), it });
+for (const it of rec.items) {
+const ref = P.itemRef(it);
+if (dd) { const k = dedupKey(it, ref); if (dd.has(k)) continue; dd.add(k); }
+flat.push({ key: rec.provider, ref, it });
+}
 }
 if (!flat.length) { LOG.note("(semua provider: 0 hasil)"); return; }
 const cols = Math.max(1, Number(dlOpts.gridCols) || 1);
@@ -6603,9 +6728,15 @@ node hotjapan-scraper.mjs mp dl <target|url> [...] [-o DIR] [--res WxH]
 - --providers kb,rt subset provider; -J JSON gabung; -o DIR out
 - --lang L diteruskan ke missav (ms) di mode mp (mirror bahasa; default en,
  kalau ms 0 hasil coba --lang ja)
-- --pages N round round-robin: h1 semua provider → h2 dst, jeda 2s antar provider (default 1; 0 = s/d cap 100)
+- --pages N round round-robin: h1 semua provider → h2 dst (default 1;
+ 0 = s/d cap 100); fetch halaman paralel --mp-w N (default 4);
+ provider yang error auto-retry sekali di akhir run
 - --per N batasi max video per provider (default tak terbatas; scan stop
   begitu semua provider mencapai cap-nya)
+- dedup lintas-provider ON (judul + durasi; provider lebih awal menang);
+ --no-dd matikan
+- -O FILE arsip hasil: append satu baris JSON per item (buat jq/arsip)
+- mp dl -  = baca daftar target dari stdin (satu per baris, # komentar)
 - TTY: default vertikal (turun, 1 kolom) + thumbnail per item;
   --col N = grid menyamping N kolom (2-8) kalau mau layout lama
 - lihat LEGAL.md sebelum menggunakan`;
@@ -6615,6 +6746,9 @@ async function cmdMp(pos, flags, opts) {
 opts.thumbs = !flags["no-thumbs"];
 if (flags.col) opts.gridCols = flags.col;
 if (flags.per) opts.perProvider = flags.per;
+if (flags["mp-w"]) opts.mpWorkers = flags["mp-w"];
+if (flags["no-dd"]) opts.noDedup = true;
+if (flags["out-jsonl"]) opts.outJsonl = flags["out-jsonl"];
 const sub = pos[0];
 const rest = pos.slice(1);
 if (!sub) {
@@ -6650,8 +6784,13 @@ break;
 }
 case "dl": {
 if (!rest.length) throw new ArgError("mp dl butuh target");
+let targets = rest;
+if (rest.length === 1 && rest[0] === "-") {
+targets = parseStdinTargets(fs.readFileSync(0, "utf8"));
+if (!targets.length) throw new ArgError("stdin kosong (tak ada URL/slug, cuma kosong/#)");
+}
 STOP = false; CUR_CTL = new AbortController(); SIGINT_MODE = "download";
-try { await mpDl(rest, opts); } finally { CUR_CTL = null; }
+try { await mpDl(targets, opts); } finally { CUR_CTL = null; }
 break;
 }
 default: {
@@ -6688,6 +6827,9 @@ from: { short: "f", type: "string" },
 "no-thumbs": { short: "T", type: "bool" },
 "col": { type: "int", min: 1, max: 8 },
 per: { type: "int", min: 1 },
+"mp-w": { type: "int", min: 1, max: 15 },
+"no-dd": { type: "bool" },
+"out-jsonl": { short: "O", type: "string" },
 resume: { short: "R", type: "bool" },
 "keep-ts": { short: "k", type: "bool" },
 fast: { short: "F", type: "bool" },
@@ -6835,6 +6977,7 @@ this.fail404 = new Set();
 this.fail429 = new Map();
 this.delayMs = 0;
 this.stats = { req: 0, active: 0, maxActive: 0 };
+this.segReq = new Map();
 this.segs = [];
 this.segValid = false;
 this.uuid = "aaaaaaaa-1111-2222-3333-444444444444";
@@ -6848,6 +6991,7 @@ this.fail404.clear();
 this.fail429.clear();
 this.delayMs = 0;
 this.stats = { req: 0, active: 0, maxActive: 0 };
+this.segReq.clear();
 }
 async start(segs, valid) {
 this.segs = segs;
@@ -6884,6 +7028,7 @@ return res.end(s);
 const sm = /\/(seg\w+)\.ts$/.exec(p);
 if (sm) {
 const idx = parseInt(sm[1].replace(/\D/g, ""), 10);
+this.segReq.set(idx, (this.segReq.get(idx) || 0) + 1);
 const finish = () => {
 if (this.delayMs) setTimeout(() => res.end(this.segs[idx % this.segs.length]), this.delayMs);
 else res.end(this.segs[idx % this.segs.length]);
@@ -7079,6 +7224,47 @@ check(!jsonErr, "net T7 json selesai tanpa error");
 check(captured.some((l) => l.includes('"progress"')), "net T7 progress JSON lines");
 check(captured.some((l) => l.includes('"status":"done"')), "net T7 JSON done");
 check(captured.every((l) => { try { JSON.parse(l); return true; } catch { return false; } }), "net T7 semua stdout valid JSON");
+
+// ── T9: integritas cache — segmen korup terdeteksi via hash, di-fetch ulang ──
+{
+const dir9 = path.join(dir, "t9");
+fs.mkdirSync(dir9, { recursive: true });
+cdn.reset();
+cdn.delayMs = 60;
+cdn.mediaN = 60;
+STOP = false;
+CUR_CTL = new AbortController();
+const p9 = downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30, keys: [], mediaSeq: 0, hasEnd: true, map: null, byteRange: false }, path.join(dir9, "vid"),
+{ resume: true, workers: 4, maxWorkers: 8, quiet: true });
+const man9 = path.join(dir9, "vid.ts.part.json");
+let m9 = null;
+const t90 = Date.now();
+while (Date.now() - t90 < 8000) {
+try { m9 = JSON.parse(fs.readFileSync(man9, "utf8")); if (m9.written >= 3) break; } catch { }
+await sleep(20);
+}
+STOP = true;
+CUR_CTL.abort();
+let e9 = null;
+try { await p9; } catch (x) { e9 = x; }
+check(e9 && /dibatalkan/.test(e9.message), "net T9 partial cache tersimpan saat abort");
+// rusak 1 byte di segmen idx 2 (bukan segmen terakhir yang tertulis)
+const man9f = JSON.parse(fs.readFileSync(man9, "utf8"));
+check(Array.isArray(man9f.lens) && Array.isArray(man9f.hashes) && man9f.lens.length >= 3, "net T9 manifest memuat lens+hashes");
+const off2 = man9f.lens[0] + man9f.lens[1];
+const fd9 = fs.openSync(path.join(dir9, "vid.ts.part"), "r+");
+fs.writeSync(fd9, Buffer.from([0xff]), 0, 1, off2 + 5);
+fs.closeSync(fd9);
+STOP = false;
+CUR_CTL = new AbortController();
+cdn.delayMs = 60;
+const out9 = await downloadHls({ mediaUrl: media240, segs: Array.from({ length: 60 }, (_, i) => `seg${i}.ts`), duration: 30, keys: [], mediaSeq: 0, hasEnd: true, map: null, byteRange: false }, path.join(dir9, "vid"),
+{ resume: true, workers: 4, maxWorkers: 8, quiet: true });
+check(fs.existsSync(out9), "net T9 resume selesai setelah korupsi");
+check((cdn.segReq.get(2) || 0) >= 2, `net T9 segmen korup re-fetch (seg2 diminta ${cdn.segReq.get(2)}x)`);
+check((cdn.segReq.get(0) || 0) === 1 && (cdn.segReq.get(1) || 0) === 1, "net T9 segmen valid TIDAK di-fetch ulang");
+check(!fs.existsSync(path.join(dir9, "vid.ts.part")), "net T9 cache dibersihkan setelah sukses");
+}
 
 // ── T8: engine HLS bersama (unifikasi) — AES-128 e2e, resume skip-if-exists, gagal-cepat ──
 if (!hasFfmpeg()) {
@@ -7851,6 +8037,91 @@ const rU = await mpRunAll("search", "q", 1, ["kb"], { json: true });
 check(rU[0].items.length === 5, "mp tanpa --per = tanpa cap (5 item)");
 MP_PROVIDERS.kb.search = oS; MP_PROVIDERS.kb.list = oL;
 }
+// ── A: fetch paralel (wall-clock) + urutan results stabil ──
+{
+const mk = (name, ms) => {
+let calls = 0;
+MP_PROVIDERS[name] = {
+label: name,
+itemRef: (i) => i.id,
+search: async () => { calls++; await sleep(ms); console.log(JSON.stringify({ provider: name, items: [{ id: name + "-1" }] })); },
+list: async () => { console.log(JSON.stringify({ provider: name, items: [] })); },
+};
+return () => calls;
+};
+const c1 = mk("zpw1", 600), c2 = mk("zpw2", 600);
+const t0 = Date.now();
+const rP = await mpRunAll("search", "q", 1, ["zpw1", "zpw2"], { json: true, mpWorkers: 2, retryDelayMs: 10 });
+const wall = Date.now() - t0;
+check(wall < 1100, `mp paralel wall-clock < serial (~${wall}ms; serial >= 1200ms)`);
+check(rP[0].provider === "zpw1" && rP[1].provider === "zpw2", "mp paralel urutan results tetap stabil (per keys)");
+check(rP[0].items.length === 1 && rP[1].items.length === 1, "mp paralel items ter-capture per provider (isolasi JSON)");
+check(c1() === 1 && c2() === 1, "mp paralel tiap provider dipanggil sekali");
+delete MP_PROVIDERS.zpw1; delete MP_PROVIDERS.zpw2;
+}
+// ── B: dedup lintas-provider (judul + durasi; provider awal menang) ──
+{
+const dd = dedupKey({ title: "Hello  World!!!", dur: "1:02:03" }, "x");
+check(dd === "hello world|3723", "dedupKey normalisasi judul + durasi (1:02:03 -> 3723 detik)");
+const dd2 = dedupKey({ title: "Hello World", duration: 3723 }, "y");
+check(dd2 === dd, "dedupKey durasi detik ekuivalen string dur");
+MP_PROVIDERS.zdd1 = { label: "zdd1", itemRef: (i) => i.id, search: null, list: null };
+MP_PROVIDERS.zdd2 = { label: "zdd2", itemRef: (i) => i.id, search: null, list: null };
+const titles = ["Judul Satu", "Judul Dua", "Judul Tiga"];
+const items9 = titles.map((t, i) => ({ id: i, title: t, dur: "0:05:00" }));
+const res9 = [
+{ provider: "zdd1", label: "zdd1", ok: true, total: 3, items: items9, error: null },
+{ provider: "zdd2", label: "zdd2", ok: true, total: 3, items: titles.map((t, i) => ({ id: 100 + i, title: t, dur: 300 })), error: null },
+];
+const oLog = console.log; const out9 = [];
+console.log = (...a) => { out9.push(a.join(" ")); };
+try { await mpRenderAll("search", "q", res9, { json: false }); } finally { console.log = oLog; }
+const lines = out9.filter((l) => l.startsWith("zdd"));
+check(lines.length === 3, `mp dedup 2 provider x 3 judul identik -> ${lines.length} baris unik`);
+check(lines.every((l) => l.startsWith("zdd1")), "mp dedup: provider lebih awal di urutan menang");
+const out9b = [];
+console.log = (...a) => { out9b.push(a.join(" ")); };
+try { await mpRenderAll("search", "q", res9, { json: false, noDedup: true }); } finally { console.log = oLog; }
+check(out9b.filter((l) => l.startsWith("zdd")).length === 6, "--no-dd: semua item keluar (6 baris)");
+delete MP_PROVIDERS.zdd1; delete MP_PROVIDERS.zdd2;
+}
+// ── C: retry provider gagal di akhir run ──
+{
+let fails1 = 0;
+MP_PROVIDERS.zrc1 = { label: "zrc1", itemRef: (i) => i.id,
+search: async () => { if (fails1++ === 0) throw new ScrapeError("gagal sesaat", "E_HTTP"); console.log(JSON.stringify({ provider: "zrc1", items: [{ id: "a" }] })); },
+list: null };
+let calls2 = 0;
+MP_PROVIDERS.zrc2 = { label: "zrc2", itemRef: (i) => i.id,
+search: async () => { calls2++; throw new ScrapeError("dibatalkan", "E_ABORT"); }, list: null };
+const rR = await mpRunAll("search", "q", 1, ["zrc1", "zrc2"], { json: true, retryDelayMs: 10 });
+check(rR[0].ok && rR[0].items.length === 1, "mp retry: provider error pulih di akhir run");
+check(calls2 === 1, "mp retry: E_ABORT tidak di-retry (hormati stop user)");
+delete MP_PROVIDERS.zrc1; delete MP_PROVIDERS.zrc2;
+}
+// ── E: arsip jsonl + target dari teks (pola stdin) ──
+{
+const jl = path.join(os.tmpdir(), "hotjapan-mp-test.jsonl");
+try { fs.rmSync(jl, { force: true }); } catch { }
+MP_PROVIDERS.zjl = { label: "zjl", itemRef: (i) => i.id,
+search: async () => { console.log(JSON.stringify({ provider: "zjl", items: [{ id: "j1", title: "T1" }, { id: "j2", title: "T2" }] })); },
+list: null };
+await mpRunAll("search", "q", 1, ["zjl"], { json: true, outJsonl: jl, retryDelayMs: 10 });
+delete MP_PROVIDERS.zjl;
+const jlLines = fs.readFileSync(jl, "utf8").trim().split("\n");
+check(jlLines.length === 2 && jlLines.every((l) => { const j = JSON.parse(l); return j.provider === "zjl" && j.ref; }), "mp -O: jsonl satu baris per item (valid JSON + provider + ref)");
+}
+{
+const out = await withCappedLog(async () => {
+await Promise.all([
+(async () => { await sleep(150); console.log(JSON.stringify({ provider: "p1", items: [1] })); })(),
+(async () => { await sleep(150); console.log(JSON.stringify({ provider: "p2", items: [2] })); })(),
+]);
+}, "p2");
+check(out.lines.length === 2, `withCappedLog paralel capture 2 baris (dapat ${out.lines.length})`);
+check(out.parsed?.provider === "p2", "withCappedLog paralel isolasi per label");
+}
+check(parseStdinTargets("u1\n\n# komentar\n  u2 \n") .length === 2, "mp dl -: parse stdin (baris kosong/# dibuang)");
 
 await selftestNet(check);
 
@@ -7912,6 +8183,8 @@ flags umum:
  -J --json        output mesin       -D --dry-run   rencanakan saja
  -P --providers P subset provider mode mp (default semua 15)
 --per N max video per provider (mode mp; default tak terbatas)
+--mp-w N concurrency fetch halaman mode mp (default 4; hasil tetap per-provider)
+--no-dd matikan dedup lintas-provider; -O FILE arsip jsonl hasil (mode mp)
 
 flags download (search/dl):
  -l --lang en     bahasa mirror      -o --out DIR   direktori output
