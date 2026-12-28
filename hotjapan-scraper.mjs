@@ -1755,21 +1755,23 @@ list.push({ value, w: v.w, h: v.h });
 }
 if (!list.length) return singleQualityOptions({ res: current });
 list.sort((a, b) => b.w * b.h - a.w * a.h || b.w - a.w);
-let target = 1280 * 720;
+let target = 0;
 if (current) {
 const m = String(current).match(/(\d{2,4})x(\d{2,4})/i);
 if (m) target = parseInt(m[1], 10) * parseInt(m[2], 10);
 else {
 const p = String(current).match(/^(\d{2,4})p$/i);
-if (p) { const h = parseInt(p[1], 10); target = Math.round(h * (16 / 9)) * h; }
+if (p) target = Math.round(parseInt(p[1], 10) * (16 / 9)) * parseInt(p[1], 10);
 }
 }
+if (target) {
 let best = 0, bestDiff = Infinity;
-list.forEach((o, i) => {
+list.forEach((o, i2) => {
 const d = Math.abs(o.w * o.h - target);
-if (d < bestDiff) { bestDiff = d; best = i; }
+if (d < bestDiff) { bestDiff = d; best = i2; }
 });
 if (best > 0) { const [x] = list.splice(best, 1); list.unshift(x); }
+}
 return list.map((o) => ({ value: o.value, label: o.value }));
 }
 
@@ -2030,7 +2032,7 @@ const master = info.playlists[0];
 const variants = parseMaster(master, await fetchM3u8(master));
 if (!variants.length) throw new ScrapeError("master playlist tanpa variant", "E_NET");
 LOG.note(`resolusi tersedia: ${variants.map((v) => `${v.res} (${v.bw} bps)`).join(", ")}`);
-let pick = variants[0];
+let pick = variants.reduce((a, b) => (b.bw > a.bw ? b : a)); // default: kualitas tertinggi
 if (opts.res) {
 pick = variants.find((v) => v.res === opts.res);
 if (!pick) throw new ScrapeError(`resolusi ${opts.res} tidak ada; tersedia: ${variants.map((v) => v.res).join(", ")}`, "E_NOTFOUND");
@@ -2896,6 +2898,7 @@ const r = await xhFetch(masterUrl, { ref: `https://${XH_HOST}/` });
 if (!r.ok) throw new ScrapeError(`HTTP ${r.status} master m3u8`, "E_HTTP");
 const variants = xhParseVariants(r.body, masterUrl);
 if (!variants.length) return { variantUrl: masterUrl, h: height, isMaster: true };
+ if (!res) height = Math.max(...variants.map((v) => v.h)); // default: kualitas tertinggi
 variants.sort((a, b) => Math.abs(a.h - height) - Math.abs(b.h - height) || a.h - b.h);
 const best = variants[0];
 return { variantUrl: best.uri, h: best.h, isMaster: false };
@@ -2990,7 +2993,7 @@ node hotjapan-scraper.mjs xh dl <id|slug|url> [-o DIR] [--res WxH]
 - xh info: metadata (judul, durasi, m3u8 master); target bisa id polos
  (xh...), slug penuh, atau URL
 - xh dl: unduh video full (m3u8 multi-variant -> ffmpeg -> .mp4);
- --res WxH pilih variant (default 720p; tersedia 144p-2160p)
+ --res WxH pilih variant (default: kualitas tertinggi; tersedia 144p-2160p)
 - tidak pakai DoH (site tidak di-sinkhole); butuh ffmpeg
 - -J/--json untuk output mesin; -o DIR out
 - lihat LEGAL.md sebelum menggunakan`;
@@ -3653,7 +3656,9 @@ function biSlugOf(target) {
 
 function biPickBestVariant(variants, res) {
   if (!variants || !variants.length) return null;
-  let target = 1280 * 720;
+  // default (tanpa --res): kualitas tertinggi yang tersedia
+ if (!res) return variants.reduce((a, b) => ((b.w || 0) * (b.h || 0) > (a.w || 0) * (a.h || 0) ? b : a));
+let target = 1280 * 720;
   if (res) {
     const m = String(res).match(/(\d{2,4})x(\d{2,4})/i);
     if (m) target = parseInt(m[1], 10) * parseInt(m[2], 10);
@@ -3760,7 +3765,7 @@ function biHelpText() {
   - bi search: cari via ?s=<query> (server-side, berpaginasi)
   - bi info: metadata (judul, durasi, embed vidara, master m3u8)
   - bi dl: resolve embed vidara.to -> master m3u8 -> segmen paralel ->
-    ffmpeg -> .mp4; --res WxH pilih variant (default 720p; 480x854/720x1280)
+    ffmpeg -> .mp4; --res WxH pilih variant (default: kualitas tertinggi; 480x854/720x1280)
   - -w N concurrency segmen (default 8); -k/--keep-ts simpan segment
   - tidak pakai DoH (site tidak di-sinkhole); butuh ffmpeg
   - -J/--json untuk output mesin; -o DIR out
@@ -5250,7 +5255,9 @@ node hotjapan-scraper.mjs ${key} dl <target|url> [...] [-o DIR] [--res WxH]
 
 function pickVariantByRes(variants, res) {
   if (!variants || !variants.length) return null;
-  let target = 1280 * 720;
+  // default (tanpa --res): kualitas tertinggi yang tersedia
+ if (!res) return variants.reduce((a, b) => ((b.w || 0) * (b.h || 0) > (a.w || 0) * (a.h || 0) ? b : a));
+let target = 1280 * 720;
   if (res) {
     const m = String(res).match(/(\d{2,4})x(\d{2,4})/i);
     if (m) target = parseInt(m[1], 10) * parseInt(m[2], 10);
@@ -5401,7 +5408,7 @@ node hotjapan-scraper.mjs rt dl <id|url> [...] [-o DIR] [--res WxH]
 - rt list: video terbaru (/newest); rt search: /?search=<q>
 - rt info: metadata (judul, durasi, m3u8) + daftar variant HLS
 - rt dl: unduh video full (HLS multi-variant -> segmen paralel -> ffmpeg lokal -> .mp4);
- --res WxH pilih variant (default 720p; tersedia 240p-1080p)
+ --res WxH pilih variant (default: kualitas tertinggi; tersedia 240p-1080p)
 - token HLS diambil fresh dari halaman video tiap download (kadaluarsa)
 - fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
 - anti-block auto-maks (tanpa flag): deteksi WAF/antibot/challenge
@@ -5727,7 +5734,7 @@ node hotjapan-scraper.mjs xv dl <kode|path|url> [...] [-o DIR] [--res WxH]
 - xv search: /?k=<q> (server-side)
 - xv info: metadata (judul, durasi, master m3u8) + daftar variant
 - xv dl: unduh video full (master m3u8 multi-variant -> segmen paralel -> ffmpeg lokal -> .mp4);
- --res WxH pilih variant (default 720p; tersedia 250p-1080p)
+ --res WxH pilih variant (default: kualitas tertinggi; tersedia 250p-1080p)
 - target bisa kode polos (mis. otplfvk8f9b), path /video.<kode>/<slug>,
  atau URL lengkap
 - fallback DoH otomatis kalau site/CDN ke-sinkhole DNS lokal (pola kb); butuh ffmpeg
@@ -7143,7 +7150,7 @@ TEST_NET = false;
 }
 {
  const opts = makeResOptions([{ w: 480, h: 854, uri: "a" }, { w: 720, h: 1280, uri: "b" }, { w: 1080, h: 1920, uri: "c" }], null);
- check(opts.length === 3 && opts[0].value === "720x1280" && opts[1].value === "1080x1920" && opts[2].value === "480x854", "quality: default 720p pertama, sisanya urut resolusi");
+ check(opts.length === 3 && opts[0].value === "1080x1920" && opts[1].value === "720x1280" && opts[2].value === "480x854", "quality: tanpa current -> tertinggi dulu, sisanya urut resolusi");
  const opts2 = makeResOptions([{ w: 1280, h: 720, uri: "a" }, { w: 854, h: 480, uri: "b" }], "480p");
  check(opts2[0].value === "854x480", "quality: res saat ini jadi default");
  const one = normalizeQualityOptions(singleQualityOptions({}));
@@ -7290,7 +7297,7 @@ TEST_NET = false;
  check(biIsoDurSec("P0DT0H17M22S") === 1042 && biIsoDurSec("PT3M59S") === 239 && biIsoDurSec("PT45S") === 45 && biIsoDurSec("P1DT2H") === 93600 && biIsoDurSec("") === null && biIsoDurSec("ngawur") === null,
   "bi: iso duration -> detik");
  const vars = [{ w: 480, h: 854, uri: "index_480x854.m3u8" }, { w: 720, h: 1280, uri: "index_720x1280.m3u8" }];
- check(biPickBestVariant(vars, undefined).w === 720, "bi: variant default 720p -> 720x1280");
+ check(biPickBestVariant(vars, undefined).w === 720, "bi: default -> kualitas tertinggi 720x1280");
  check(biPickBestVariant(vars, "480x854").w === 480, "bi: --res 480x854 pilih 480x854");
  check(biPickBestVariant(vars, "1080p").w === 720, "bi: --res 1080p fallback ke terdekat");
  check(biPickBestVariant([], "720p") === null, "bi: variants kosong -> null");
@@ -7368,7 +7375,7 @@ const d = fs.mkdtempSync(path.join(os.tmpdir(), "hotjapan-at-"));
  check(xvBad instanceof ArgError, "xv: target invalid ditolak");
  const pv = [
  { w: 1280, h: 720, uri: "A" }, { w: 1920, h: 1080, uri: "B" }, { w: 640, h: 360, uri: "C" }];
- check(pickVariantByRes(pv, null).uri === "A", "pickVariantByRes default 720p");
+ check(pickVariantByRes(pv, null).uri === "B", "pickVariantByRes default -> kualitas tertinggi");
  check(pickVariantByRes(pv, "1080p").uri === "B", "pickVariantByRes 1080p");
  check(pickVariantByRes(pv, "360p").uri === "C", "pickVariantByRes 360p");
  check(pickVariantByRes(pv, "1280x720").uri === "A", "pickVariantByRes WxH eksak");
