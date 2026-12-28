@@ -850,7 +850,9 @@ blob += html;
 const re = playlistRegex();
 for (const m of blob.matchAll(re))
 if (!playlists.includes(m[0])) playlists.push(m[0]);
-return { title, cover, uploadDate, playlists };
+const cast = [...html.matchAll(/<meta[^>]*property="og:video:actor"[^>]*content="([^"]*)"/gi)].map((m2) => decodeEntities(m2[1]).trim()).filter(Boolean);
+const description = decodeEntities(/<meta[^>]*name="description"[^>]*content="([^"]*)"/.exec(html)?.[1] ?? "");
+return { title, cover, uploadDate, ...(cast.length ? { cast } : {}), ...(description ? { description } : {}), playlists };
 }
 
 class RetryPolicy {
@@ -2841,7 +2843,7 @@ const thumb = thumbRaw ? decodeEntities(thumbRaw).trim() : null;
 const duration = Number((html.match(/"duration"\s*:\s*(\d+)/) || [])[1]) || null;
 const m3u8Raw = (html.match(/https:\/\/video[a-z0-9.-]*\.xhcdn\.com\/[^"'\s<>]*?multi=[^"'\s<>]*?\.m3u8/i) || [])[0] || null;
 const m3u8Master = m3u8Raw ? decodeEntities(m3u8Raw) : null;
-return { id, slug: pathSeg, title: decodeEntities(title).trim(), thumb, duration, m3u8: m3u8Master, pageUrl };
+return { id, slug: pathSeg, title: decodeEntities(title).trim(), thumb, duration, m3u8: m3u8Master, details: htmlDetails(html), pageUrl };
 }
 
 async function xhVideo(target, ref) {
@@ -3125,7 +3127,7 @@ async function cmdXhInfo(target, opts) {
 const v = await xhVideo(xhValidateTarget(target), `https://${XH_HOST}/`);
 const out = {
 provider: "xhamster", kind: "info", id: v.id, slug: v.slug, title: v.title,
-m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb, pageUrl: v.pageUrl,
+m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb, ...(v.details && Object.keys(v.details).length ? { details: v.details } : {}), pageUrl: v.pageUrl,
 };
 if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
 console.log(`judul : ${out.title || "-"}`);
@@ -3135,6 +3137,7 @@ console.log(`durasi : ${out.durationFmt || "?"}`);
 console.log(`m3u8 : ${out.m3u8}`);
 console.log(`thumb : ${out.thumb || "-"}`);
 console.log(`url : ${out.pageUrl}`);
+if (out.details) console.log(`detail : ${detailLine(out.details)}`);
 await renderThumbUrl(out.thumb, out.id || out.slug, opts);
 }
 
@@ -3640,7 +3643,7 @@ function biParseVideoPage(html, pageUrl) {
   const iframe = decodeEntities((html.match(/<iframe[^>]*src="([^"]+)"/i) || [])[1] || "");
   const embedUrl = iframe || null;
   const vidaraCode = embedUrl ? (embedUrl.match(/^https?:\/\/(?:www\.)?vidara\.to\/e\/([A-Za-z0-9]+)/i) || [])[1] || null : null;
-  return { title, thumb, durationIso, durationSec: biIsoDurSec(durationIso), embedUrl, vidaraCode };
+  return { title, thumb, durationIso, durationSec: biIsoDurSec(durationIso), embedUrl, vidaraCode, jav: biJavInfo(html) };
 }
 
 function biValidateTarget(t) {
@@ -3905,7 +3908,7 @@ async function cmdBiInfo(target, opts) {
   const out = {
     provider: "bokepi", kind: "info", slug: v.slug, title: v.title,
     duration: v.duration, durationFmt: xhFmtDur(v.duration), durationIso: v.durationIso,
-    thumb: v.thumb, embedUrl: v.embedUrl, code: v.code, m3u8: v.m3u8, pageUrl: v.pageUrl,
+    thumb: v.thumb, embedUrl: v.embedUrl, code: v.code, m3u8: v.m3u8, ...(v.jav && Object.keys(v.jav).length ? { jav: v.jav } : {}), pageUrl: v.pageUrl,
   };
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
   console.log(`judul   : ${out.title || "-"}`);
@@ -3915,7 +3918,8 @@ async function cmdBiInfo(target, opts) {
   console.log(`m3u8    : ${out.m3u8}`);
   console.log(`thumb   : ${out.thumb || "-"}`);
   console.log(`url     : ${out.pageUrl}`);
-  await renderThumbUrl(out.thumb, out.slug, opts);
+  if (out.jav) console.log(`jav : ${detailLine(out.jav)}`);
+await renderThumbUrl(out.thumb, out.slug, opts);
 }
 
 async function cmdBiDl(targets, opts) {
@@ -4721,6 +4725,61 @@ if (!raw) return "";
 return (raw.match(/.{1,8}/g) || []).map((c) => parseInt(c, 16).toString(36)).join("");
 } catch { return ""; }
 }
+// ── field detail bersama (views/likes/rating/comments/uploader); markup beda-beda per provider,
+//    coba urut; diisi cuma yang ketemu; html polos -> {} ──
+function htmlDetails(html) {
+const s = String(html || "");
+const d = {};
+const num = (t) => {
+if (!t) return null;
+let v = t.replace(/[.,]/g, "");
+const suf = v.match(/^(\d+)([KMB])$/i);
+if (suf) v = String(Math.round(parseInt(suf[1], 10) * (suf[2].toUpperCase() === "K" ? 1e3 : suf[2].toUpperCase() === "M" ? 1e6 : 1e9)));
+return Number(v) || null;
+};
+let m;
+if ((m = s.match(/id="v-views"[\s\S]*?<strong class="mobile-hide">([\d.,]+)/))) d.views = num(m[1]); // xv
+else if ((m = s.match(/class="ep-view-counter" title="Views">(\d+)/))) d.views = num(m[1]); // ep
+else if ((m = s.match(/class="video-info__text">([\d.,]+)\s*views/i))) d.views = num(m[1]); // xf
+else if ((m = s.match(/data-testid="video-view-count">([\d.,]+[KMB]?)\s*views/i))) { // rt
+d.views = num(m[1]);
+if ((m = s.match(/data-percent="(\d+)"/))) d.ratingPct = Number(m[1]);
+if ((m = s.match(/video-infobox-uploader-name">\s*<a[^>]*>([^<]+)</))) d.uploader = decodeEntities(m[1]).trim();
+} else if ((m = s.match(/"views":(\d+),"comments":(\d+)/))) { // xh: JSON blob
+d.views = num(m[1]);
+d.comments = Number(m[2]);
+if ((m = s.match(/"likes":(\d+),"dislikes":(\d+),"value":(\d+)/))) {
+d.likes = Number(m[1]);
+d.dislikes = Number(m[2]);
+d.ratingPct = Number(m[3]);
+}
+}
+if ((m = s.match(/class="likeup"[^>]*><i>(\d+)/))) { // ep
+d.likes = Number(m[1]);
+if ((m = s.match(/class="likedown"[^>]*><i>(\d+)/))) d.dislikes = Number(m[1]);
+}
+if ((m = s.match(/class="rating-good-perc[^"]*">(\d+(?:\.\d+)?)/))) d.ratingPct = Number(m[1]); // xv: good%
+return d;
+}
+function detailLine(d) {
+return Object.entries(d).map(([k, val]) => `${k}=${val}`).join(" ");
+}
+// bokepi: blok "Movie Information" di og:description (JAV: code/release/actress/studio/...)
+function biJavInfo(html) {
+const raw = decodeEntities((html.match(/<meta[^>]*property="og:description"[^>]*content="([^"]*)"/i) || [])[1] || "");
+const i = raw.indexOf("Movie Information");
+if (i < 0) return {};
+const KEYS = "Code|Release Date|Category|Director|Studio|Style Label|Tags|Series|Actor|Actress";
+const text = raw.slice(i);
+const grab = (k) => {
+const m = text.match(new RegExp(k + ":[ \\t]*([^]*?)\\s*(?=" + KEYS + ":|$)", "i"));
+return m ? m[1].trim() || null : null;
+};
+const out = {};
+for (const [key, val] of [["code", grab("Code")], ["releaseDate", grab("Release Date")], ["category", grab("Category")], ["director", grab("Director")], ["studio", grab("Studio")], ["styleLabel", grab("Style Label")], ["tags", grab("Tags")], ["series", grab("Series")], ["actor", grab("Actor")], ["actress", grab("Actress")]])
+if (val) out[key] = val;
+return out;
+}
 function epParseVideoPage(html, pageUrl) {
 const s = String(html || "");
 const vid = (s.match(/EP\.video\.player\.vid\s*=\s*["']?([a-z0-9]+)/i) || [])[1] || "";
@@ -4730,7 +4789,7 @@ const title = tubeMeta(s, "og:title").replace(/\s*-\s*EPORNER\s*$/i, "");
 const poster = (s.match(/EP\.video\.player\.poster\s*=\s*["']?([^"'\n]+)/i) || [])[1] || "";
 const durM = s.match(/"duration"\s*:\s*(\d+(?:\.\d+)?)/);
 if (!vid || !b36) throw new ScrapeError("player eporner tidak ditemukan di halaman video", "E_PARSE");
-return { id: vid, b36, title: decodeEntities(title).replace(/\s+/g, " ").trim(), thumb: tubeMeta(s, "og:image") || (poster ? tubeNormUrl(decodeEntities(poster)) : null), duration: durM ? Number(durM[1]) : null, pageUrl };
+return { id: vid, b36, title: decodeEntities(title).replace(/\s+/g, " ").trim(), thumb: tubeMeta(s, "og:image") || (poster ? tubeNormUrl(decodeEntities(poster)) : null), duration: durM ? Number(durM[1]) : null, details: htmlDetails(s), pageUrl };
 }
 async function epFetchVariants(v) {
 const xhr = `https://${EP_HOST}/xhr/video/${v.id}?hash=${v.b36}&domain=${EP_HOST.replace(/^www\./, "")}&pixelRatio=1&mobile=0&embed=0&vr=0&hlsReport=minimal&dashReport=minimal`;
@@ -4936,12 +4995,14 @@ if (!variants.length) throw new ScrapeError("source MP4 tnaflix tak ditemukan", 
 variants.sort((a, b) => b.h - a.h);
 const title = (tubeMeta(s, "og:title") || (s.match(/<title>([^<]*)<\/title>/) || [])[1] || "").replace(/\s*-\s*TNAFlix\s*.*$/i, "").replace(/\s*-\s*Tnaflix\.com/i, "");
 const durM = s.match(/data-duration="(\d+)"/);
+const um = s.match(/"uploadDate"\s*:\s*"([^"]+)"/);
 return {
 id, slug: `video/${id}`,
 title: decodeEntities(title).replace(/\s+/g, " ").trim(),
 thumb: tubeMeta(s, "og:image") || (s.match(/<video[^>]*poster="([^"]+)"/) || [])[1] || null,
 duration: durM ? Number(durM[1]) : null,
 variants,
+details: um ? { uploadDate: um[1] } : {},
 pageUrl: r.url || u,
 };
 }
@@ -5085,6 +5146,7 @@ title: decodeEntities(title).replace(/\s+/g, " ").trim(),
 thumb: tubeMeta(s, "og:image") || null,
 duration: durM ? Math.floor(Number(durM[1]) / 100) : null,
 variants,
+details: htmlDetails(s),
 pageUrl: r.url || u,
 };
 }
@@ -5203,13 +5265,14 @@ const out = {
 provider: D.label, kind: "info", id: v.id, slug: v.slug, title: v.title,
 duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb,
 variants: v.variants.map((it) => (it.w ? `${it.w}x${it.h}` : (it.label || it.uri))),
-pageUrl: v.pageUrl,
+...(v.details && Object.keys(v.details).length ? { details: v.details } : {}),pageUrl: v.pageUrl,
 };
 if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
 console.log(`judul : ${out.title || "-"}`);
 console.log(`id : ${out.id}`);
 console.log(`durasi : ${out.durationFmt || "?"}`);
 console.log(`variant : ${out.variants.join(", ")}`);
+if (out.details) console.log(`detail : ${detailLine(out.details)}`);
 console.log(`thumb : ${out.thumb || "-"}`);
 console.log(`url : ${out.pageUrl}`);
 await renderThumbUrl(out.thumb, out.id || key, opts);
@@ -5329,7 +5392,7 @@ function rtParseVideoPage(html, pageUrl) {
     try { hlsPath = JSON.parse(`"${hlsPath}"`); } catch { hlsPath = hlsPath.replace(/\\\//g, "/"); }
   }
   const hlsUrl = hlsPath ? new URL(hlsPath, `https://${RT_HOST}/`).toString() : null;
-  return { id, slug: id, title, thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null, duration, hlsUrl, pageUrl };
+  return { id, slug: id, title, thumb: thumbRaw ? decodeEntities(thumbRaw).trim() : null, duration, hlsUrl, details: htmlDetails(s), pageUrl };
 }
 
 function rtValidateTarget(t) {
@@ -5545,14 +5608,14 @@ async function cmdRtInfo(target, opts) {
     provider: "redtube", kind: "info", id: v.id, slug: v.slug, title: v.title,
     m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb,
     variants: v.variants.map((it) => (`${it.w}x${it.h}`)), pageUrl: v.pageUrl,
-  };
+    ...(v.details && Object.keys(v.details).length ? { details: v.details } : {}),  };
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
   console.log(`judul   : ${out.title || "-"}`);
   console.log(`id      : ${out.id}`);
   console.log(`durasi  : ${out.durationFmt || "?"}`);
   console.log(`m3u8    : ${out.m3u8}`);
   console.log(`variant : ${out.variants.join(", ")}`);
-  console.log(`thumb   : ${out.thumb || "-"}`);
+  if (out.details) console.log(`detail : ${detailLine(out.details)}`);  console.log(`thumb   : ${out.thumb || "-"}`);
   console.log(`url     : ${out.pageUrl}`);
   await renderThumbUrl(out.thumb, out.id || out.slug, opts);
 }
@@ -5668,7 +5731,7 @@ function xvParseVideoPage(html, pageUrl) {
     (s.match(/https:\/\/[^"'\s<>]*\/hls\.m3u8[^"'\s<>]*/i) || [])[0] || "";
   if (hlsRaw.includes("\\/")) hlsRaw = hlsRaw.replace(/\\\//g, "/");
   const m3u8 = hlsRaw ? decodeEntities(hlsRaw) : null;
-  return { id, title, thumb, duration, m3u8, pageUrl };
+  return { id, title, thumb, duration, m3u8, details: htmlDetails(s), pageUrl };
 }
 
 function xvValidateTarget(t) {
@@ -5872,14 +5935,14 @@ async function cmdXvInfo(target, opts) {
     provider: "xvideos", kind: "info", id: v.id, slug: v.slug, title: v.title,
     m3u8: v.m3u8, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb,
     variants: v.variants.map((it) => (`${it.w}x${it.h}`)), pageUrl: v.pageUrl,
-  };
+    ...(v.details && Object.keys(v.details).length ? { details: v.details } : {}),  };
   if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
   console.log(`judul   : ${out.title || "-"}`);
   console.log(`id      : ${out.id}`);
   console.log(`durasi  : ${out.durationFmt || "?"}`);
   console.log(`m3u8    : ${out.m3u8}`);
   console.log(`variant : ${out.variants.join(", ")}`);
-  console.log(`thumb   : ${out.thumb || "-"}`);
+  if (out.details) console.log(`detail : ${detailLine(out.details)}`);  console.log(`thumb   : ${out.thumb || "-"}`);
   console.log(`url     : ${out.pageUrl}`);
   await renderThumbUrl(out.thumb, out.id || "xv", opts);
 }
@@ -7155,6 +7218,20 @@ TEST_NET = false;
  check(opts2[0].value === "854x480", "quality: res saat ini jadi default");
  const one = normalizeQualityOptions(singleQualityOptions({}));
  check(one.length === 1 && one[0].value === "", "quality: provider tanpa variant -> 1 opsi default");
+{
+const d1 = htmlDetails('<span data-testid="video-view-count">647K views</span><div class="rating_percent js_rating_percent" data-percent="83"></div><span class="video-infobox-uploader-name"><a>OsanpoMilkJP</a></span>');
+check(d1.views === 647000 && d1.ratingPct === 83 && d1.uploader === "OsanpoMilkJP", "details: rt markup (suffix K, rating, uploader)");
+const d2 = htmlDetails('<div id="v-views"><strong class="mobile-hide">1,760,033</strong></div><span class="rating-good-perc hide-if-zero">100</span>');
+check(d2.views === 1760033 && d2.ratingPct === 100, "details: xv markup");
+const d3 = htmlDetails('"views":3181927,"comments":60,"likes":10903,"dislikes":196,"value":98');
+check(d3.views === 3181927 && d3.comments === 60 && d3.likes === 10903 && d3.dislikes === 196 && d3.ratingPct === 98, "details: xh JSON blob");
+check(Object.keys(htmlDetails("<html></html>")).length === 0, "details: html polos -> {}");
+const j1 = biJavInfo('<meta property="og:description" content="Movie Information: Code: NSPS-982 Release Date: 2021-04-13 Studio: Nagae Tags: Affair, Drama Actress: Mutou Ayaka"/>');
+check(j1.code === "NSPS-982" && j1.releaseDate === "2021-04-13" && j1.studio === "Nagae" && j1.tags === "Affair, Drama" && j1.actress === "Mutou Ayaka", "bi: jav info dari og:description");
+check(Object.keys(biJavInfo("<html></html>")).length === 0, "bi: non-JAV -> {}");
+const j2 = biJavInfo('<meta property="og:description" content="Movie Information: Code: SNOS-464 Release Date: 2026-12-22 Studio: S1 NO.1 STYLE Label: SNOS Tags: OL Actress: Konoha Mitsu"/>');
+check(j2.studio === "S1 NO.1" && j2.styleLabel === "SNOS" && j2.tags === "OL" && j2.actress === "Konoha Mitsu", "bi: kunci case-insensitive (STYLE Label live)");
+}
 }
 {
  const v = xhParseVideoPage(`<meta property="og:title" content="X"><meta property="og:image" content="https://ic-vt-nss.xhcdn.com/a/1.webp"><script>var x = {"duration": 125, "videoId": "xhABC12"};</script><script>const u="https://video-nss.xhcdn.com/a/abc.m3u8?multi=1&x=1.m3u8";</script>`, "https://xhamster.com/videos/t-xhABC12");
