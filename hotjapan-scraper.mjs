@@ -6008,6 +6008,247 @@ async function cmdXv(pos, flags, opts) {
 }
 
 
+// ── PH/YP/T8: mediaDefinition JSON di halaman video (1 request extra utk endpoint token yp/t8);
+//    ph = HLS (challenge PoW + Referer wajib), yp/t8 = MP4 direct (yp Referer wajib);
+//    dipakai via mode mp (auto-detect url/ID); tanpa CLI sub-komando ──
+function grabJsonArr(html, key) {
+const s = String(html || "");
+let i = s.indexOf('"' + key + '":');
+const q0 = i >= 0 ? 1 : 0;
+if (i < 0) i = s.indexOf(key + ":");
+if (i < 0) return null;
+const q = q0 || s[i] === '"';
+const wm = s.slice(i + (q ? 1 : 0) + key.length).match(/^(?:")?\s*:\s*\[/);
+if (!wm) return null;
+const st = i + (q ? 1 : 0) + key.length + wm[0].length - 1;
+let depth = 0, inStr = false, esc = false;
+for (let k = st; k < s.length; k++) {
+const ch = s[k];
+if (inStr) {
+if (esc) esc = false;
+else if (ch === "\\") esc = true;
+else if (ch === '"') inStr = false;
+} else if (ch === '"') inStr = true;
+else if (ch === "[") depth++;
+else if (ch === "]") { depth--; if (depth === 0) { try { return JSON.parse(s.slice(st, k + 1)); } catch { return null; } } }
+}
+return null;
+}
+function phSolveChallenge(html) {
+const m = String(html).match(/function go\(\) \{([\s\S]*?)\}\s*\/\/--><\/script>/);
+if (!m) return null;
+const c = m[1].replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
+const pm = c.match(/var p=(\d+);/), sm = c.match(/var s=(\d+);/);
+if (!pm || !sm) return null;
+let cookie;
+const doc = { set cookie(v) { cookie = v; }, get cookie() { return cookie; }, location: { reload() {} } };
+const lf = (n) => { if (isNaN(n) || !isFinite(n)) return NaN; if (n == 0) return 0; if (n % 1 || n * n < 2) return 1; if (n % 2 == 0) return 2; if (n % 3 == 0) return 3; const mm = Math.sqrt(n); for (let i = 7; i <= mm; i += 30) { for (const d of [i, i + 4, i + 6, i + 10, i + 12, i + 16, i + 22, i + 24]) if (n % d === 0) return d; } return n; };
+try { return new Function("p", "s", "leastFactor", "document", c + "\nreturn document.cookie;")(+pm[1], +sm[1], lf, doc) || null; } catch { return null; }
+}
+async function phPage(url) {
+let r = await westFetch(url, { ref: "https://www.pornhub.com/" });
+if (r.status !== 200) throw new ScrapeError(`HTTP ${r.status} pada ${url}`, classifyHttp(r.status));
+let html = String(r.body || "");
+if (html.includes("function go()")) {
+const c = phSolveChallenge(html);
+if (!c) throw new ScrapeError("challenge PH tak bisa dipecahkan (markup berubah)", "E_BLOCKED");
+r = await westFetch(url, { ref: "https://www.pornhub.com/", headers: { cookie: c.split(";")[0] } });
+if (r.status !== 200) throw new ScrapeError(`HTTP ${r.status} setelah challenge PH`, classifyHttp(r.status));
+html = String(r.body || "");
+if (html.includes("function go()")) throw new ScrapeError("challenge PH tak lolos setelah solve", "E_BLOCKED");
+}
+return html;
+}
+function phValidateTarget(t) {
+const s = String(t).trim();
+if (/^https?:\/\/(?:www\.)?pornhub\.com\/view_video\.php\?(?:viewkey|view_key)=[a-z0-9]+/i.test(s)) return `https://www.pornhub.com/view_video.php?viewkey=${s.match(/[?&](?:viewkey|view_key)=([a-z0-9]+)/i)[1]}`;
+if (/^https?:\/\/(?:www\.)?pornhub\.com\/(\d+)\/?/i.test(s)) return `https://www.pornhub.com/view_video.php?viewkey=${s.match(/pornhub\.com\/(\d+)/i)[1]}`;
+if (/^[a-z0-9]{6,32}$/i.test(s)) return `https://www.pornhub.com/view_video.php?viewkey=${s}`;
+throw new ArgError(`target ph: viewkey (hex/desimal), url pornhub, atau kode: "${s}"`);
+}
+async function phVideo(target, res = null) {
+const u = phValidateTarget(target);
+const s = await phPage(u);
+const variants = ((grabJsonArr(s, "mediaDefinitions") || []).filter((d) => d.format === "hls")).map((d) => ({ w: Number(d.width) || 0, h: Number(d.height) || 0, uri: d.videoUrl, label: `${d.height}p` }));
+if (!variants.length) throw new ScrapeError("variant HLS tak ditemukan di halaman PH (mediaDefinitions berubah?)", "E_PARSE");
+const best = pickVariantByRes(variants, res) || variants[0];
+const title = decodeEntities((s.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1] || "").replace(/\s+/g, " ").trim();
+const thumb = decodeEntities((s.match(/<meta[^>]*property="og:image"[^>]*content="([^"]*)"/i) || [])[1] || "").trim();
+const durM = s.match(/"duration"\s*:\s*"?([0-9]+)/);
+return { id: (u.match(/viewkey=([a-z0-9]+)/i) || [])[1] || u, title, thumb, duration: durM ? Number(durM[1]) : null, m3u8: best.uri, variants, pageUrl: u };
+}
+async function cmdPhInfo(target, opts = {}) {
+const v = await phVideo(target, opts.res);
+const out = { provider: "pornhub", kind: "info", id: v.id, title: v.title, duration: v.duration, durationFmt: xhFmtDur(v.duration), m3u8: v.m3u8, thumb: v.thumb, variants: v.variants.map((it) => `${it.w}x${it.h}`), pageUrl: v.pageUrl };
+if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+console.log(`judul : ${out.title || "-"}`);
+console.log(`id : ${out.id}`);
+console.log(`durasi : ${out.durationFmt || "?"}`);
+console.log(`m3u8 : ${out.m3u8}`);
+console.log(`variant : ${out.variants.join(", ")}`);
+console.log(`thumb : ${out.thumb || "-"}`);
+console.log(`url : ${out.pageUrl}`);
+await renderThumbUrl(out.thumb, out.id, opts);
+}
+async function cmdPhDl(targets, opts = {}) {
+const outDir = opts.out || ".";
+fs.mkdirSync(outDir, { recursive: true });
+for (const t of targets) {
+if (STOP) break;
+const v = await phVideo(t, opts.res);
+if (opts.dryRun) {
+if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: "ph", target: t, title: v.title }));
+else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+continue;
+}
+await renderThumbUrl(v.thumb, v.id, opts);
+if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+const pick = pickVariantByRes(v.variants, opts.res) || v.variants[0];
+LOG.action(`unduh ${v.title || v.id} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+const out = await westDownloadHls(pick.uri, path.join(outDir, `ph-${cleanFileName(v.title || v.id, v.id)}`), { ref: "https://www.pornhub.com/", workers: opts.workers, quiet: opts.quiet, keepTs: opts.keepTs });
+LOG.ok(`simpan: ${out}`);
+}
+}
+function phParseCards(html) {
+const s = String(html || "");
+const out = [];
+const seen = new Set();
+for (const m of s.matchAll(/<a[^>]*href="\/view_video\.php\?(?:viewkey|view_key)=([a-z0-9]+)"[^>]*title="([^"]*)"/g)) {
+if (seen.has(m[1])) continue;
+seen.add(m[1]);
+const block = s.slice(m.index, m.index + 900);
+const thumb = (block.match(/<img[^>]*\b(?:src|data-src)="(https?:[^"]+)"/) || [])[1] || "";
+out.push({ id: m[1], slug: m[1], title: decodeEntities(m[2]).replace(/\s+/g, " ").trim() || null, url: `https://www.pornhub.com/view_video.php?viewkey=${m[1]}`, thumb: thumb ? decodeEntities(thumb).trim() : null });
+}
+return out;
+}
+async function cmdPhList(startPage, maxPages, opts = {}) {
+const s = await phPage("https://www.pornhub.com/");
+const items = phParseCards(s);
+if (opts.json) { console.log(JSON.stringify({ provider: "pornhub", kind: "list", pages: 1, total: items.length, items }, null, 2)); return; }
+if (!items.length) { console.log("(tidak ada video)"); return; }
+for (const it of items) console.log(`${it.id}\t${it.title || ""}\t${it.thumb || ""}`);
+}
+async function cmdPhSearch(query, startPage, maxPages, opts = {}) {
+const q = encodeURIComponent(String(query));
+const p = startPage > 1 ? `&page=${startPage}` : "";
+const s = await phPage(`https://www.pornhub.com/video/search?search=${q}${p}`);
+const items = phParseCards(s);
+if (opts.json) { console.log(JSON.stringify({ provider: "pornhub", kind: "search", query, pages: 1, total: items.length, items }, null, 2)); return; }
+if (!items.length) { console.log("(tidak ada video)"); return; }
+for (const it of items) console.log(`${it.id}\t${it.title || ""}\t${it.thumb || ""}`);
+}
+function ypValidateTarget(t) {
+const s = String(t).trim();
+if (/^https?:\/\/(?:www\.)?youporn\.com\/watch\/(\d+)\/?/i.test(s)) return `https://www.youporn.com/watch/${s.match(/youporn\.com\/watch\/(\d+)/i)[1]}/`;
+if (/^\d{6,12}$/.test(s)) return `https://www.youporn.com/watch/${s}/`;
+throw new ArgError(`target yp: id video YouPorn (angka) atau url watch: "${s}"`);
+}
+function t8ValidateTarget(t) {
+const s = String(t).trim();
+if (/^https?:\/\/(?:www\.)?tube8\.com\/porn-video\/(\d+)\/?/i.test(s)) return `https://www.tube8.com/porn-video/${s.match(/tube8\.com\/porn-video\/(\d+)/i)[1]}/`;
+if (/^\d{6,12}$/.test(s)) return `https://www.tube8.com/porn-video/${s}/`;
+throw new ArgError(`target t8: id video Tube8 (angka) atau url porn-video: "${s}"`);
+}
+async function ypt8Variants(s, host) {
+const defs = grabJsonArr(s, "mediaDefinition");
+const ep = (defs || []).find((d) => d.format === "mp4") || (defs || [])[0];
+if (!ep || !ep.videoUrl) throw new ScrapeError(`mediaDefinition tak ditemukan di halaman ${host} (markup berubah?)`, "E_PARSE");
+const mr = await westFetch(ep.videoUrl, { ref: `https://${host}/` });
+let list = [];
+try { const j = JSON.parse(String(mr.body || "").trim() || "[]"); if (Array.isArray(j)) list = j; } catch { }
+if (!list.length) throw new ScrapeError(`endpoint media ${host} kosong (token kadaluarsa?) — ulang`, "E_PARSE");
+return list.map((x) => ({ w: Math.round((Number(x.quality) || 0) * 16 / 9), h: Number(x.quality) || 0, uri: x.videoUrl, label: `${x.quality}p` }));
+}
+async function ypt8Video(u, host, res = null) {
+const r = await westFetch(u, { ref: `https://${host}/` });
+if (r.status === 404) throw new ScrapeError("video tidak ditemukan", "E_NOTFOUND");
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${u}`, classifyHttp(r.status));
+const s = String(r.body || "");
+const variants = await ypt8Variants(s, host);
+const best = pickVariantByRes(variants, res) || variants[0];
+const title = decodeEntities((s.match(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i) || [])[1] || "").replace(/\s+/g, " ").trim();
+const thumb = decodeEntities((s.match(/<meta[^>]*property="og:image"[^>]*content="([^"]*)"/i) || [])[1] || "").trim();
+const durM = s.match(/"duration"\s*:\s*"?([0-9]+)/);
+return { id: u.split("/").filter(Boolean).pop(), title, thumb, duration: durM ? Number(durM[1]) : null, variants, best, pageUrl: u };
+}
+function ypVideo(target, res = null) { return ypt8Video(ypValidateTarget(target), "www.youporn.com", res); }
+function t8Video(target, res = null) { return ypt8Video(t8ValidateTarget(target), "www.tube8.com", res); }
+async function cmdYpInfo(target, opts = {}) {
+const v = await ypVideo(target, opts.res);
+const out = { provider: "youporn", kind: "info", id: v.id, title: v.title, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb, variants: v.variants.map((it) => `${it.w}x${it.h}`), pageUrl: v.pageUrl };
+if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+console.log(`judul : ${out.title || "-"}`);
+console.log(`id : ${out.id}`);
+console.log(`durasi : ${out.durationFmt || "?"}`);
+console.log(`variant : ${out.variants.join(", ")}`);
+console.log(`thumb : ${out.thumb || "-"}`);
+console.log(`url : ${out.pageUrl}`);
+await renderThumbUrl(out.thumb, out.id, opts);
+}
+async function cmdT8Info(target, opts = {}) {
+const v = await t8Video(target, opts.res);
+const out = { provider: "tube8", kind: "info", id: v.id, title: v.title, duration: v.duration, durationFmt: xhFmtDur(v.duration), thumb: v.thumb, variants: v.variants.map((it) => `${it.w}x${it.h}`), pageUrl: v.pageUrl };
+if (opts.json) { console.log(JSON.stringify(out, null, 2)); return; }
+console.log(`judul : ${out.title || "-"}`);
+console.log(`id : ${out.id}`);
+console.log(`durasi : ${out.durationFmt || "?"}`);
+console.log(`variant : ${out.variants.join(", ")}`);
+console.log(`thumb : ${out.thumb || "-"}`);
+console.log(`url : ${out.pageUrl}`);
+await renderThumbUrl(out.thumb, out.id, opts);
+}
+async function ypt8DlCore(targets, opts, host, prefix) {
+const outDir = opts.out || ".";
+fs.mkdirSync(outDir, { recursive: true });
+for (const t of targets) {
+if (STOP) break;
+const v = host === "www.youporn.com" ? await ypVideo(t, opts.res) : await t8Video(t, opts.res);
+if (opts.dryRun) {
+if (opts.json) console.log(JSON.stringify({ dryRun: true, provider: prefix, target: t, title: v.title }));
+else LOG.note(`dry-run: ${v.title || t} -> ${outDir} (tak diunduh)`);
+continue;
+}
+await renderThumbUrl(v.thumb, v.id, opts);
+if (STOP) throw new ScrapeError("dibatalkan", "E_ABORT");
+const pick = pickVariantByRes(v.variants, opts.res) || v.variants[0];
+LOG.action(`unduh ${v.title || v.id} (${xhFmtDur(v.duration) || "?"})${opts.res ? ` @ ${opts.res}` : ""}`);
+const out = await westDownloadMp4(pick.uri, path.join(outDir, `${prefix}-${cleanFileName(v.title || v.id, v.id)}`), {
+ref: `https://${host}/`, quiet: opts.quiet,
+refreshUrl: async () => { const vv = host === "www.youporn.com" ? await ypVideo(v.pageUrl, opts.res) : await t8Video(v.pageUrl, opts.res); return (pickVariantByRes(vv.variants, opts.res) || vv.variants[0]).uri; },
+});
+LOG.ok(`simpan: ${out}`);
+}
+}
+function cmdYpDl(targets, opts) { return ypt8DlCore(targets, opts, "www.youporn.com", "yp"); }
+function cmdT8Dl(targets, opts) { return ypt8DlCore(targets, opts, "www.tube8.com", "t8"); }
+function ypt8ParseCards(html, host, seg) {
+const s = String(html || "");
+const out = [];
+const seen = new Set();
+for (const m of s.matchAll(/<article[^>]*data-video-id="(\d+)"[^>]*aria-label="([^"]*)"/g)) {
+if (seen.has(m[1])) continue;
+seen.add(m[1]);
+const block = s.slice(m.index, m.index + 1500);
+const thumb = (block.match(/data-src="(https?:[^"]+)"/) || [])[1] || "";
+out.push({ id: m[1], slug: m[1], title: decodeEntities(m[2]).replace(/\s+/g, " ").trim() || null, url: `https://${host}/${seg}/${m[1]}/`, thumb: thumb ? decodeEntities(thumb).trim() : null });
+}
+return out;
+}
+async function ypt8ListSearch(kind, host, seg, label, q, startPage, opts) {
+const page = kind === "search" && startPage > 1 ? `&page=${startPage}` : "";
+const url = kind === "list" ? `https://${host}/` : `https://${host}/${seg === "watch" ? "search" : "searches.html"}/?${seg === "watch" ? "query" : "q"}=${encodeURIComponent(String(q || ""))}${page}`;
+const r = await westFetch(url, { ref: `https://${host}/` });
+if (!r.ok) throw new ScrapeError(`HTTP ${r.status} pada ${url}`, classifyHttp(r.status));
+const items = ypt8ParseCards(String(r.body || ""), host, seg);
+if (opts.json) { console.log(JSON.stringify({ provider: label, kind, query: q || null, pages: 1, total: items.length, items }, null, 2)); return; }
+if (!items.length) { console.log("(tidak ada video)"); return; }
+for (const it of items) console.log(`${it.id}\t${it.title || ""}\t${it.thumb || ""}`);
+}
+function cmdYpList(sp, pages, o) { return ypt8ListSearch("list", "www.youporn.com", "watch", "youporn", null, sp, o); }
+function cmdYpSearch(q, sp, pages, o) { return ypt8ListSearch("search", "www.youporn.com", "watch", "youporn", q, sp, o); }
+function cmdT8List(sp, pages, o) { return ypt8ListSearch("list", "www.tube8.com", "porn-video", "tube8", null, sp, o); }
+function cmdT8Search(q, sp, pages, o) { return ypt8ListSearch("search", "www.tube8.com", "porn-video", "tube8", q, sp, o); }
 async function msCollectPage(kind, arg, page, opts = {}) {
 const lang = String(opts.lang || "en").toLowerCase();
 const q = encodeURIComponent(arg || "");
@@ -6048,7 +6289,7 @@ if (!items.length) { console.log("(tidak ada video)"); return; }
 for (const it of items) console.log(`${it.slug}\t${it.title}\t${it.thumb}`);
 }
 
-const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv", "xn", "ep", "tf", "p3", "xf"];
+const MP_ALL = ["ms", "kb", "xh", "js", "bi", "rt", "xv", "xn", "ep", "tf", "p3", "xf", "ph", "yp", "t8"];
 
 const MP_PROVIDERS = {
 ms: { label: "missav", itemRef: (i) => i.slug || "", validate: msValidateTarget, info: (t, o) => cmdInfo(msValidateTarget(t), o.lang || "en", o.thumbs !== false), dl: (ts, o) => cmdDl(ts.map(msValidateTarget), o), search: (q, p, o, sp) => msProviderItems("search", q, sp, o), list: (sp, p, o) => msProviderItems("list", null, sp, o) },
@@ -6058,6 +6299,9 @@ js: { label: "jsubindo", itemRef: (i) => i.code || i.slug || "", validate: jsVal
 bi: { label: "bokepi", itemRef: (i) => i.slug || i.id || "", validate: biValidateTarget, info: cmdBiInfo, dl: cmdBiDl, search: cmdBiSearch, list: cmdBiList },
 rt: { label: "redtube", itemRef: (i) => i.id || i.slug || "", validate: rtValidateTarget, info: cmdRtInfo, dl: cmdRtDl, search: cmdRtSearch, list: cmdRtList },
 xv: { label: "xvideos", itemRef: (i) => i.id || i.slug || "", validate: xvValidateTarget, info: cmdXvInfo, dl: cmdXvDl, search: cmdXvSearch, list: cmdXvList },
+ph: { label: "pornhub", itemRef: (i) => i.id || i.slug || "", validate: phValidateTarget, info: cmdPhInfo, dl: cmdPhDl, search: (q, p, o, sp) => cmdPhSearch(q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => cmdPhList(sp ?? 1, p ?? 0, o) },
+yp: { label: "youporn", itemRef: (i) => i.id || i.slug || "", validate: ypValidateTarget, info: cmdYpInfo, dl: cmdYpDl, search: (q, p, o, sp) => cmdYpSearch(q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => cmdYpList(sp ?? 1, p ?? 0, o) },
+t8: { label: "tube8", itemRef: (i) => i.id || i.slug || "", validate: t8ValidateTarget, info: cmdT8Info, dl: cmdT8Dl, search: (q, p, o, sp) => cmdT8Search(q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => cmdT8List(sp ?? 1, p ?? 0, o) },
 // ── 6 provider tube (engine bersama TUBE_DEFS): xn HSL butuh ffmpeg; ep/pt/tf/p3/xf MP4 langsung ──
 xn: { label: "xnxx", itemRef: (i) => i.id || "", validate: (t) => xnValidateTarget(t), info: (t, o) => tubeInfo("xn", t, o), dl: (ts, o) => tubeDl("xn", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "xn", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "xn", null, sp ?? 1, p ?? 0, o) },
 ep: { label: "eporner", itemRef: (i) => i.id || "", validate: (t) => epVideo(t), info: (t, o) => tubeInfo("ep", t, o), dl: (ts, o) => tubeDl("ep", ts, o), search: (q, p, o, sp) => tubeScanKind("search", "ep", q, sp ?? 1, p ?? 0, o), list: (sp, p, o) => tubeScanKind("list", "ep", null, sp ?? 1, p ?? 0, o) },
@@ -6087,10 +6331,13 @@ if (s.includes("xvideos.com")) return ["xv"];
 if (s.includes("xhamster.com")) return ["xh"];
 if (s.includes("jsubindo.xyz")) return ["js"];
 if (s.includes("bokepi.tv") || s.includes("vidara.to")) return ["bi"];
+if (s.includes("pornhub.com")) return ["ph"];
+if (s.includes("youporn.com")) return ["yp"];
+if (s.includes("tube8.com")) return ["t8"];
 if (MIRRORS.some((m) => s.includes(m))) return ["ms"];
 if (/^xh[a-z0-9]{4,}$/.test(s) || /-xh[a-z0-9]+$/.test(s)) return ["xh"];
-if (/^\d{4,}$/.test(s)) return ["rt", "js"];
-if (/^[a-z0-9]{6,32}$/.test(s)) return ["xv", "js", "bi", "kb"];
+if (/^\d{4,}$/.test(s)) return ["rt", "js", "ph", "yp", "t8"];
+if (/^[a-z0-9]{6,32}$/.test(s)) return ["xv", "js", "bi", "kb", "ph"];
 if (/^[a-z0-9][a-z0-9-]{2,}$/.test(s)) return ["ms", "kb", "bi", "js", "xh"];
 return MP_ALL.slice();
 }
@@ -6342,7 +6589,7 @@ throw e;
 }
 
 function mpHelpText() {
-return `mode multiprovider (12 provider: ms missav · kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos · xn xnxx · ep eporner · tf tnaflix · p3 porn300 · xf xxxfiles):
+return `mode multiprovider (15 provider: ms missav · kb kingbokep · xh xhamster · js jsubindo · bi bokepi · rt redtube · xv xvideos · xn xnxx · ep eporner · tf tnaflix · p3 porn300 · xf xxxfiles · ph pornhub · yp youporn · t8 tube8):
 node hotjapan-scraper.mjs mp search <query> [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp list [page] [--pages N] [--providers P]
 node hotjapan-scraper.mjs mp info <target|url>
@@ -7566,7 +7813,17 @@ check(mpDetectProvider("https://tnaflix.com/video123").join(",") === "tf", "mp U
 check(mpDetectProvider("https://www.porn300.com/video/slug-1/").join(",") === "p3", "mp URL porn300 -> p3");
 check(mpDetectProvider("https://www.xxxfiles.com/video/abc").join(",") === "xf", "mp URL xxxfiles -> xf");
 check(MP_PROVIDERS.xn && MP_PROVIDERS.ep && MP_PROVIDERS.tf && MP_PROVIDERS.p3 && MP_PROVIDERS.xf, "mp registry 5 tube ada");
-check(MP_ALL.length === 12, "mp MP_ALL 12 provider");
+check(MP_PROVIDERS.ph && MP_PROVIDERS.yp && MP_PROVIDERS.t8, "mp registry ph/yp/t8 ada");
+check(mpDetectProvider("https://www.pornhub.com/view_video.php?viewkey=abc").join(",") === "ph", "mp detect url pornhub");
+check(mpDetectProvider("https://www.youporn.com/watch/123/").join(",") === "yp", "mp detect url youporn");
+check(mpDetectProvider("https://www.tube8.com/porn-video/123/").join(",") === "t8", "mp detect url tube8");
+check(grabJsonArr('x mediaDefinition: [{"a":1,"u":"https://x/v?a=1"}]; t', "mediaDefinition")?.[0]?.a === 1, "grabJsonArr bracket balance");
+check(grabJsonArr("<html></html>", "mediaDefinition") === null, "grabJsonArr tak ada -> null");
+check(grabJsonArr('k: [{"u":"a[1]b","x":"}"}]', "k")?.[0]?.u === "a[1]b", "grabJsonArr bracket di dalam string aman");
+check(grabJsonArr('{"mediaDefinition":[{"a":1}]};', "mediaDefinition")?.[0]?.a === 1, "grabJsonArr kunci JSON berquote");
+check(phSolveChallenge('<html><script type="text/javascript"><!--\nfunction leastFactor(n) { return 1; }\nfunction go() {\n var p=102; var s=6; var n;\nif ((s >> 1) & 1)p+= 0;/*\np-= */\nn=leastFactor(p);\ndocument.cookie="KEY="+n+"*"+p/n+":"+s+":3372156765:1;path=/;";\ndocument.location.reload(true);\n}\n//--></script></html>') === "KEY=2*51:6:3372156765:1;path=/;", "ph: solver PoW challenge -> cookie KEY");
+check(phSolveChallenge("<html></html>") === null, "ph: non-challenge -> null");
+check(MP_ALL.length === 15, "mp MP_ALL 15 provider");
 check(mpParseProviders("").join(",") === MP_ALL.join(","), "mp --providers kosong = semua");
 check(mpParseProviders("rt, xv").join(",") === "rt,xv", "mp --providers filter + dedup");
 let bad = false;
@@ -7582,7 +7839,7 @@ check(MP_PROVIDERS.ms.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemR
 check(MP_PROVIDERS.kb.itemRef({ slug: "HSS-1", id: "x" }) === "HSS-1", "mp itemRef kb = slug");
 check(MP_PROVIDERS.js.itemRef({ code: "abc123", slug: "y" }) === "abc123", "mp itemRef js = code");
 check(MP_PROVIDERS.xv.itemRef({ id: "hetmvdm0d28", slug: "z" }) === "hetmvdm0d28", "mp itemRef xv = id");
-check(Object.keys(MP_PROVIDERS).length === 12, "mp registry 12 provider");
+check(Object.keys(MP_PROVIDERS).length === 15, "mp registry 15 provider");
 }
 {
 const oS = MP_PROVIDERS.kb.search, oL = MP_PROVIDERS.kb.list;
@@ -7645,7 +7902,7 @@ xf <sub> provider xxxfiles.com (barat; unduh MP4 langsung, tanpa ffmpeg):
 list [page] · search <q> · info <id|url> · dl <id|url> [--res WxH]
  ms (missav) provider native: command info/search/dl/thumb di atas; di mode
 mp ikut sebagai provider "ms" (list via /en/new, search via /en/search)
-mp <sub> multi-provider (12 sekaligus: ms,kb,xh,js,bi,rt,xv,xn,ep,tf,p3,xf):
+mp <sub> multi-provider (15 sekaligus: ms,kb,xh,js,bi,rt,xv,xn,ep,tf,p3,xf,ph,yp,t8):
  search <q> / list [page] gabung semua provider [--providers P];
  info <t|url> / dl <t|url> auto-detect provider; tanpa sub = menu (TTY)
 
@@ -7653,7 +7910,7 @@ flags umum:
  -h --help        bantuan (exit 0)   -V --version   versi
  -q --quiet       minimal output     -v --verbose   detail
  -J --json        output mesin       -D --dry-run   rencanakan saja
- -P --providers P subset provider mode mp (default semua 12)
+ -P --providers P subset provider mode mp (default semua 15)
 --per N max video per provider (mode mp; default tak terbatas)
 
 flags download (search/dl):
