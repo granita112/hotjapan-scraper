@@ -1733,6 +1733,9 @@ async function fetchThumbUrl(url, ref = null) {
 if (!url || !/^https?:\/\//i.test(String(url))) return null;
 // guard SSRF: URL thumbnail berasal dari konten yang discrape — tolak host privat/internal
 try { assertPublicHttpUrl(String(url)); } catch (e) { LOG.debug(`thumbnail diblok guard: ${e.message}`); return null; }
+// sebagian CDN (phncdn/ypncdn) balas 403 kalau tanpa Referer; origin gambar cukup
+let refHdr = ref;
+if (!refHdr) { try { refHdr = new URL(String(url)).origin + "/"; } catch { refHdr = null; } }
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), 15000);
 const onAbort = () => ctl.abort();
@@ -1743,9 +1746,9 @@ try {
 	signal: ctl.signal,
 	headers: {
 	"user-agent": UA_POOL[0].ua,
-	"accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+	"accept": "image/webp,image/apng,image/*,*/*;q=0.8",
 	"accept-language": "id-ID,id;q=0.9,en;q=0.8",
-	...(ref ? { "referer": ref } : {}),
+	...(refHdr ? { "referer": refHdr } : {}),
 	},
 	});
 	if (!r.ok) return null;
@@ -6553,7 +6556,7 @@ for (const rec of results) {
 if (!rec.ok) continue;
 const P = MP_PROVIDERS[rec.provider];
 for (const it of rec.items) {
-lines.push(JSON.stringify({ provider: rec.provider, ref: P.itemRef(it), title: it.title || null, url: it.url || it.thumb || P.itemRef(it) || null }));
+lines.push(JSON.stringify({ provider: rec.provider, ref: P.itemRef(it), title: it.title || null, url: it.url || it.thumb || P.itemRef(it) || null, thumb: it.thumb || null }));
 }
 }
 if (lines.length) fs.appendFileSync(dlOpts.outJsonl, lines.join("\n") + "\n");
@@ -7315,6 +7318,26 @@ check((cdn.segReq.get(0) || 0) === 1 && (cdn.segReq.get(1) || 0) === 1, "net T9 
 check(!fs.existsSync(path.join(dir9, "vid.ts.part")), "net T9 cache dibersihkan setelah sukses");
 }
 
+// ── T10: fetchThumbUrl — Referer default membuat CDN (phncdn/ypncdn) lolos ──
+{
+const thJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x41)]);
+let thumbAccept = "";
+const tsrv = http.createServer((req, res) => {
+thumbAccept = req.headers.accept || "";
+if (!req.headers.referer) { res.writeHead(403, { "content-type": "text/html" }); res.end("<html>403</html>"); return; }
+res.writeHead(200, { "content-type": "image/jpeg" });
+res.end(thJpg);
+});
+await new Promise((r) => tsrv.listen(0, "127.0.0.1", r));
+const turl = `http://127.0.0.1:${tsrv.address().port}/t.jpg`;
+const got = await fetchThumbUrl(turl, null);
+check(got && looksLikeImage(got), "net T10 fetchThumbUrl kirim Referer default -> gambar terambil");
+const got2 = await fetchThumbUrl(turl, "https://www.pornhub.com/");
+check(got2 && looksLikeImage(got2), "net T10 fetchThumbUrl referer eksplisit tetap dipakai");
+check(!/avif/i.test(thumbAccept), "net T10 accept tidak minta avif (CDN balas webp/jpg yang didukung)");
+tsrv.close();
+}
+
 // ── T8: engine HLS bersama (unifikasi) — AES-128 e2e, resume skip-if-exists, gagal-cepat ──
 if (!hasFfmpeg()) {
 check(true, "net T8 (skip: ffmpeg tidak ada)");
@@ -7688,6 +7711,7 @@ TEST_NET = false;
  const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP")]);
  check(looksLikeImage(jpg) && looksLikeImage(png) && looksLikeImage(webp), "thumb: magic jpeg/png/webp diterima");
  check(!looksLikeImage(Buffer.from("<html><body>404</body></html>")) && !looksLikeImage(null) && !looksLikeImage(Buffer.alloc(4)), "thumb: HTML/kosong ditolak");
+check(!looksLikeImage(Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from("ftypavif")])), "thumb: avif ditolak (tidak dirender)");
 }
 {
  const lines = providerCardLines(2, { slug: "abc", title: "Judul", thumb: "https://x/a.jpg", duration: "12:26" });
@@ -8093,7 +8117,7 @@ let calls = 0;
 MP_PROVIDERS[name] = {
 label: name,
 itemRef: (i) => i.id,
-search: async () => { calls++; await sleep(ms); console.log(JSON.stringify({ provider: name, items: [{ id: name + "-1" }] })); },
+search: async () => { calls++; await sleep(ms); console.log(JSON.stringify({ provider: name, items: [{ id: name + "-1", title: name + " title", thumb: `https://cdn.example/${name}.jpg` }] })); },
 list: async () => { console.log(JSON.stringify({ provider: name, items: [] })); },
 };
 return () => calls;
@@ -8105,6 +8129,7 @@ const wall = Date.now() - t0;
 check(wall < 1100, `mp paralel wall-clock < serial (~${wall}ms; serial >= 1200ms)`);
 check(rP[0].provider === "zpw1" && rP[1].provider === "zpw2", "mp paralel urutan results tetap stabil (per keys)");
 check(rP[0].items.length === 1 && rP[1].items.length === 1, "mp paralel items ter-capture per provider (isolasi JSON)");
+check(rP[0].items[0].thumb === "https://cdn.example/zpw1.jpg" && rP[1].items[0].thumb === "https://cdn.example/zpw2.jpg", "mp paralel thumbnail ikut ter-capture per provider");
 check(c1() === 1 && c2() === 1, "mp paralel tiap provider dipanggil sekali");
 delete MP_PROVIDERS.zpw1; delete MP_PROVIDERS.zpw2;
 }
@@ -8117,10 +8142,10 @@ check(dd2 === dd, "dedupKey durasi detik ekuivalen string dur");
 MP_PROVIDERS.zdd1 = { label: "zdd1", itemRef: (i) => i.id, search: null, list: null };
 MP_PROVIDERS.zdd2 = { label: "zdd2", itemRef: (i) => i.id, search: null, list: null };
 const titles = ["Judul Satu", "Judul Dua", "Judul Tiga"];
-const items9 = titles.map((t, i) => ({ id: i, title: t, dur: "0:05:00" }));
+const items9 = titles.map((t, i) => ({ id: i, title: t, dur: "0:05:00", thumb: `https://cdn.example/t${i}.jpg` }));
 const res9 = [
 { provider: "zdd1", label: "zdd1", ok: true, total: 3, items: items9, error: null },
-{ provider: "zdd2", label: "zdd2", ok: true, total: 3, items: titles.map((t, i) => ({ id: 100 + i, title: t, dur: 300 })), error: null },
+{ provider: "zdd2", label: "zdd2", ok: true, total: 3, items: titles.map((t, i) => ({ id: 100 + i, title: t, dur: 300, thumb: `https://cdn.example/alt${i}.jpg` })), error: null },
 ];
 const oLog = console.log; const out9 = [];
 console.log = (...a) => { out9.push(a.join(" ")); };
@@ -8128,6 +8153,7 @@ try { await mpRenderAll("search", "q", res9, { json: false }); } finally { conso
 const lines = out9.filter((l) => l.startsWith("zdd"));
 check(lines.length === 3, `mp dedup 2 provider x 3 judul identik -> ${lines.length} baris unik`);
 check(lines.every((l) => l.startsWith("zdd1")), "mp dedup: provider lebih awal di urutan menang");
+check(lines.every((l) => l.split("\t").length === 4 && /^https:\/\/cdn\.example\/t\d\.jpg$/.test(l.split("\t")[3])), "mp TSV non-TTY: kolom ke-4 = thumbnail provider awal");
 const out9b = [];
 console.log = (...a) => { out9b.push(a.join(" ")); };
 try { await mpRenderAll("search", "q", res9, { json: false, noDedup: true }); } finally { console.log = oLog; }
@@ -8153,12 +8179,12 @@ delete MP_PROVIDERS.zrc1; delete MP_PROVIDERS.zrc2;
 const jl = path.join(os.tmpdir(), "hotjapan-mp-test.jsonl");
 try { fs.rmSync(jl, { force: true }); } catch { }
 MP_PROVIDERS.zjl = { label: "zjl", itemRef: (i) => i.id,
-search: async () => { console.log(JSON.stringify({ provider: "zjl", items: [{ id: "j1", title: "T1" }, { id: "j2", title: "T2" }] })); },
+search: async () => { console.log(JSON.stringify({ provider: "zjl", items: [{ id: "j1", title: "T1", thumb: "https://cdn.example/j1.jpg" }, { id: "j2", title: "T2", thumb: "https://cdn.example/j2.jpg" }] })); },
 list: null };
 await mpRunAll("search", "q", 1, ["zjl"], { json: true, outJsonl: jl, retryDelayMs: 10 });
 delete MP_PROVIDERS.zjl;
 const jlLines = fs.readFileSync(jl, "utf8").trim().split("\n");
-check(jlLines.length === 2 && jlLines.every((l) => { const j = JSON.parse(l); return j.provider === "zjl" && j.ref; }), "mp -O: jsonl satu baris per item (valid JSON + provider + ref)");
+check(jlLines.length === 2 && jlLines.every((l) => { const j = JSON.parse(l); return j.provider === "zjl" && j.ref && j.thumb === `https://cdn.example/${j.ref}.jpg`; }), "mp -O: jsonl satu baris per item (valid JSON + provider + ref + thumb)");
 }
 {
 const out = await withCappedLog(async () => {
@@ -8171,6 +8197,15 @@ check(out.lines.length === 2, `withCappedLog paralel capture 2 baris (dapat ${ou
 check(out.parsed?.provider === "p2", "withCappedLog paralel isolasi per label");
 }
 check(parseStdinTargets("u1\n\n# komentar\n  u2 \n") .length === 2, "mp dl -: parse stdin (baris kosong/# dibuang)");
+// ── thumbnail: non-TTY tidak render gambar; SSRF guard tetap aktif ──
+{
+check(await renderThumbUrl("https://cdn.example/a.jpg", "a") === false, "thumb: non-TTY tidak render gambar inline");
+check(await fetchThumbUrl("http://127.0.0.1:1/a.jpg") === null, "thumb: guard tolak host privat/localhost");
+check(await fetchThumbUrl("") === null && await fetchThumbUrl("bukan-url") === null, "thumb: url invalid -> null");
+const resJ = [{ provider: "zdd1", label: "zdd1", ok: true, total: 1, items: [{ id: 0, title: "T", thumb: "https://cdn.example/j.jpg" }], error: null }];
+const capJ = await withCappedLog(() => mpRenderAll("search", "q", resJ, { json: true }), "multi");
+check(capJ.parsed?.results?.[0]?.items?.[0]?.thumb === "https://cdn.example/j.jpg", "mp -J: thumbnail ikut di output JSON");
+}
 // ── anti-bot: deteksi WAF multi-vendor ──
 check(!!westBlockReason(200, {}, "<html>dataDome captcha</html>"), "west detect DataDome");
 check(!!westBlockReason(200, {}, "px-cdn challenge pxvid"), "west detect PerimeterX/pxvid");
