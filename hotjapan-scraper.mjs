@@ -235,6 +235,13 @@ if (ok) { it.fails = 0; it.until = 0; return; }
 it.fails++;
 it.until = Date.now() + Math.min(300000, 15000 * 2 ** (it.fails - 1));
 }
+failAll() {
+const now = Date.now();
+for (const it of this.items) {
+it.fails++;
+it.until = now + 60000;
+}
+}
 summary() {
 return this.items.map((x) => {
 try { const s = new URL(x.url); s.username = ""; s.password = ""; return s.host; } catch { return "proxy?"; }
@@ -689,7 +696,7 @@ function markMirrorOk(dom) {
 MIRROR_STATE.set(dom, { until: 0, fails: 0 });
 }
 function looksChallenge(text) {
-return /just a moment|cf-browser-verification|cf-chl-|attention required!? \| cloudflare|enable javascript and cookies to continue|verify you are human/i.test(text);
+return /just a moment|cf-browser-verification|cf-chl-|attention required!? \| cloudflare|enable javascript and cookies to continue|verify you are human|turnstile|datadome|challenges\.cloudflare/i.test(text);
 }
 function mirrorOrder() {
 const now = Date.now();
@@ -4063,14 +4070,39 @@ rotateFingerprint();
 westUa = getProfile().ua;
 }
 
+// circuit breaker: N blokir beruntun per-host -> buka 60s (stop bakar IP +
+// hemat launch headless); sukses di-host itu reset state
+const WEST_BLOCK_TRIP = 4;
+const westBlockStreak = new Map();
+function westBumpBlock(host) {
+const st = westBlockStreak.get(host) ?? { streak: 0, openUntil: 0 };
+st.streak++;
+let tripped = false;
+if (st.streak >= WEST_BLOCK_TRIP && st.openUntil <= Date.now()) {
+st.openUntil = Date.now() + 60000;
+tripped = true;
+}
+westBlockStreak.set(host, st);
+return { streak: st.streak, openUntil: st.openUntil, tripped };
+}
+function westCircuitOpenMs(host) {
+const st = westBlockStreak.get(host);
+return st && st.openUntil > Date.now() ? st.openUntil - Date.now() : 0;
+}
+function westClearBlock(host) { westBlockStreak.delete(host); }
+
 function westBlockReason(status, headers, sample) {
 const h = {};
 for (const [k, v] of Object.entries(headers || {})) h[k.toLowerCase()] = Array.isArray(v) ? v.join(",") : String(v);
 if (h["cf-mitigated"] === "challenge") return "cf-mitigated: challenge";
 const srv = h["server"] || "";
 if ((status === 403 || status === 406 || status === 451) && /cloudfront|akamai|waf/i.test(srv)) return `WAF ${srv} (HTTP ${status})`;
+if ((status === 403 || status === 406) && /cloudflare/i.test(srv)) return "Cloudflare (HTTP " + status + ")";
+if (h["px-cdn"] || h["imn-v"]) return "PerimeterX/Imperva (HTTP " + status + ")";
 const t = String(sample || "");
 if (looksChallenge(t)) return "JS-challenge (CF/antibot)";
+if (/datadome|captcha-delivery/i.test(t.slice(0, 5000))) return "DataDome antibot (HTTP " + status + ")";
+if (/px-cdn|pxvid|perimeterx|imperva|_incap/i.test(t.slice(0, 5000))) return "PerimeterX/Imperva (HTTP " + status + ")";
 if (/access denied|you are blocked|request has been blocked|blocked by (cloudflare|a web application)|unusual activity/i.test(t.slice(0, 5000))) return `HTTP ${status} (WAF/antibot)`;
 if (status === 451) return "HTTP 451 (blokir legal/regional)";
 return null;
@@ -4266,12 +4298,28 @@ const r = PROXY
 const sample = typeof r.body === "string" ? r.body : (r.buf ? r.buf.toString("utf8", 0, 8000) : "");
 const reason = westBlockReason(r.status, r.headers, sample);
 if (reason) {
+const openMs = westCircuitOpenMs(u0.hostname);
+if (openMs > 0) {
+// circuit masih open: fail-fast, jangan bakar IP lagi
+throw new ScrapeError(
+`diblokir ${u0.hostname} (${reason}) — circuit open ${Math.round(openMs / 1000)}s lagi (blokir beruntun); tambah --proxy sehat / --headless force`,
+"E_BLOCKED", { status: r.status });
+}
+const b = westBumpBlock(u0.hostname);
 westRotateFingerprint();
 if (r.proxyUrl) PROXY?.mark(r.proxyUrl, false);
+if (b.tripped) {
+if (PROXY) { PROXY.failAll(); LOG.err(`west ${u0.hostname}: ${b.streak}x blokir beruntun — circuit open 60s + fail-all proxy`); }
+else LOG.err(`west ${u0.hostname}: ${b.streak}x blokir beruntun — circuit open 60s`);
+throw new ScrapeError(
+`diblokir ${u0.hostname} (${reason}) — circuit open (blokir beruntun; IP/fingerprint kemungkinan burn). Coba --proxy lain / --headless force`,
+"E_BLOCKED", { status: r.status });
+}
 const isCdnHost = /rdtcdn|xvideos-cdn|cdn77|rncdn7/i.test(u0.hostname);
 if (!opts.binary && !isCdnHost && opts.headless !== false && HEADLESS_MODE !== "off") {
 const hs = await westHeadless(url, opts.ref);
 if (hs.ok) {
+westClearBlock(u0.hostname);
 LOG.err(`west ${u0.hostname}: blokir (${reason}) — lolos via headless; cookies disimpan`);
 return { status: 200, ok: true, url: u0.href, headers: {}, buf: Buffer.from(hs.html), body: hs.html, viaHeadless: true };
 }
@@ -4297,6 +4345,7 @@ if (r.proxyUrl) PROXY?.mark(r.proxyUrl, false);
 await new Promise((x) => setTimeout(x, 500 * (attempt + 1)));
 continue;
 }
+westClearBlock(u0.hostname); // sukses = IP sehat, reset streak
 return r;
 } catch (e) {
 if (e instanceof ScrapeError && (e.code === "E_BLOCKED" || e.code === "E_ABORT" || e.code === "E_DEP")) throw e;
@@ -8122,6 +8171,33 @@ check(out.lines.length === 2, `withCappedLog paralel capture 2 baris (dapat ${ou
 check(out.parsed?.provider === "p2", "withCappedLog paralel isolasi per label");
 }
 check(parseStdinTargets("u1\n\n# komentar\n  u2 \n") .length === 2, "mp dl -: parse stdin (baris kosong/# dibuang)");
+// ── anti-bot: deteksi WAF multi-vendor ──
+check(!!westBlockReason(200, {}, "<html>dataDome captcha</html>"), "west detect DataDome");
+check(!!westBlockReason(200, {}, "px-cdn challenge pxvid"), "west detect PerimeterX/pxvid");
+check(!!westBlockReason(403, { server: "cloudflare" }, ""), "west detect Cloudflare 403 body kosong");
+check(!!westBlockReason(200, { "imn-v": "x" }, ""), "west detect Imperva via header imn-v");
+check(westBlockReason(200, {}, "<html>halaman normal</html>") === null, "west page normal bukan block");
+// ── anti-bot: circuit breaker per-host ──
+{
+const zh = "zt.example";
+westClearBlock(zh);
+let b = westBumpBlock(zh);
+check(!b.tripped && b.streak === 1, "breaker: blokir ke-1 belum trip");
+westBumpBlock(zh);
+westBumpBlock(zh);
+b = westBumpBlock(zh);
+check(b.tripped && westCircuitOpenMs(zh) > 55000, "breaker: 4x blokir = circuit open ~60s");
+westBumpBlock(zh);
+check(westCircuitOpenMs(zh) > 55000, "breaker: blokir saat open tetap open (tak nambah openUntil)");
+westClearBlock(zh);
+check(westCircuitOpenMs(zh) === 0, "breaker: reset setelah sukses");
+}
+// ── anti-bot: ProxyPool.failAll ──
+{
+const pp = new ProxyPool(["http://127.0.0.1:9", "http://127.0.0.1:10"]);
+pp.failAll();
+check(pp.items.every((x) => x.until > Date.now() && x.fails === 1), "failAll: semua proxy cooldown 60s");
+}
 
 await selftestNet(check);
 
